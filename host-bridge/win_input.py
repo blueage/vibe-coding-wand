@@ -377,6 +377,71 @@ def _run_osascript(script: str, timeout_s: float = 2.0) -> Tuple[bool, str]:
         return (False, str(exc))
 
 
+# macOS 虚拟键码
+_MAC_VK_RETURN = 36
+_MAC_VK_V = 9
+_MAC_VK_ESCAPE = 53
+_MAC_FLAG_CMD = 1 << 20
+_MAC_FLAG_SHIFT = 1 << 17
+
+# macOS 英文字符 -> 虚拟键码（US 布局，供 send_hotkey 的 CGEvent 路径使用）
+_MAC_CHAR_VK = {
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+    "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+    "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38,
+    "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47,
+    "`": 50, " ": 49,
+}
+
+
+def _mac_post_key(vk: int, flags: int = 0) -> bool:
+    """
+    用 CoreGraphics CGEvent 直接投递按键，绕开 System Events。
+    仅需「辅助功能」权限，不需要「自动化/Apple Events」权限（后者缺失时报 -10004 privilege violation）。
+    """
+    if not IS_MACOS:
+        return False
+    try:
+        cg = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+        )
+        cf = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        # 预检辅助功能权限；无权限时 CGEventPost 会静默丢弃事件
+        try:
+            cg.CGPreflightPostEventAccess.restype = ctypes.c_bool
+            if not cg.CGPreflightPostEventAccess():
+                return False
+        except AttributeError:
+            pass
+        cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+        cg.CGEventCreateKeyboardEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool
+        ]
+        cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+        for is_down in (True, False):
+            ev = cg.CGEventCreateKeyboardEvent(None, vk, is_down)
+            if not ev:
+                return False
+            if flags:
+                cg.CGEventSetFlags(ev, flags)
+            cg.CGEventPost(0, ev)  # kCGHIDEventTap
+            cf.CFRelease(ev)
+            time.sleep(0.008)
+        return True
+    except Exception:
+        return False
+
+
+def _mac_paste_via_cgevent() -> bool:
+    return _mac_post_key(_MAC_VK_V, _MAC_FLAG_CMD)
+
+
 _MAC_CG_LIB = None
 _MAC_CF_LIB = None
 
@@ -711,18 +776,25 @@ def type_text_at_cursor(
     if IS_MACOS:
         backup_text = get_clipboard_unicode()
         if set_clipboard_unicode(cleaned):
-            paste_ok, _ = _run_osascript(
-                'tell application "System Events" to keystroke "v" using {command down}'
-            )
+            # 优先用 CGEvent（只需辅助功能权限）；System Events 需要额外的
+            # 「自动化」权限，缺失时会报 -10004 privilege violation。
+            paste_ok = _mac_paste_via_cgevent()
+            paste_method = "macos_pbcopy_cgevent_cmd_v"
+            if not paste_ok:
+                paste_ok, _ = _run_osascript(
+                    'tell application "System Events" to keystroke "v" using {command down}'
+                )
+                paste_method = "macos_pbcopy_cmd_v"
             if paste_ok and auto_enter:
                 time.sleep(0.05)
-                _run_osascript('tell application "System Events" to key code 36')
+                if not _mac_post_key(_MAC_VK_RETURN):
+                    _run_osascript('tell application "System Events" to key code 36')
             time.sleep(restore_delay_s)
             set_clipboard_unicode(backup_text)
             if paste_ok:
                 return {
                     "ok": True,
-                    "method": "macos_pbcopy_cmd_v",
+                    "method": paste_method,
                     "chars": len(cleaned),
                     "auto_enter": bool(auto_enter),
                     "auto_enter_suppressed": False,
@@ -1205,7 +1277,9 @@ def send_hotkey(combo: str, dry_run: bool = False) -> Dict[str, Any]:
     vks = parse_hotkey_vks(combo)
     struct_size = ctypes.sizeof(INPUT)
     fg_title = get_foreground_window_title()
-    if not vks:
+    # macOS 分支按字符串自行解析，不依赖 Windows 虚拟键码表
+    # （'Cmd+V' 这类组合在 _VK_MAP 里查不到，会被 parse_hotkey_vks 返回空）
+    if not vks and not IS_MACOS:
         return {
             "ok": False,
             "combo": combo,
@@ -1254,20 +1328,36 @@ def send_hotkey(combo: str, dry_run: bool = False) -> Dict[str, Any]:
             else:
                 key_tok = p
         using_clause = f" using {{{', '.join(mods)}}}" if mods else ""
+        cg_flags = 0
+        if "command down" in mods:
+            cg_flags |= _MAC_FLAG_CMD
+        if "shift down" in mods:
+            cg_flags |= _MAC_FLAG_SHIFT
+        if "option down" in mods:
+            cg_flags |= 1 << 19  # kCGEventFlagMaskAlternate
+        if "control down" in mods:
+            cg_flags |= 1 << 18  # kCGEventFlagMaskControl
+
         if key_tok in ("enter", "return"):
-            ok, _ = _run_osascript(f'tell application "System Events" to key code 36{using_clause}')
+            ok = _mac_post_key(_MAC_VK_RETURN, cg_flags)
         elif key_tok in ("esc", "escape"):
-            ok, _ = _run_osascript(f'tell application "System Events" to key code 53{using_clause}')
+            ok = _mac_post_key(_MAC_VK_ESCAPE, cg_flags)
         elif len(key_tok) == 1:
-            escaped = key_tok.replace('"', '\\"')
-            ok, _ = _run_osascript(
-                f'tell application "System Events" to keystroke "{escaped}"{using_clause}'
-            )
+            ok = False
+            cg_vk = _MAC_CHAR_VK.get(key_tok.lower())
+            if cg_vk is not None:
+                ok = _mac_post_key(cg_vk, cg_flags)
+            if not ok:
+                # 回退：字符键用 osascript（需「自动化」权限）
+                escaped = key_tok.replace('"', '\\"')
+                ok, _ = _run_osascript(
+                    f'tell application "System Events" to keystroke "{escaped}"{using_clause}'
+                )
         else:
             ok = False
         return {
             "ok": ok,
-            "method": "macos_osascript_hotkey",
+            "method": "macos_cgevent_hotkey",
             "combo": combo,
             "vks": vks,
             "input_struct_bytes": struct_size,

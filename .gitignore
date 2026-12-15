@@ -25,3 +25,4 @@ agy-plugin/blender/renders/
 # User generated root launchers
 START_VIBE_WAND.bat
 *.tmp
+.DS_Store

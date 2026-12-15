@@ -6,6 +6,16 @@
 https://github.com/user-attachments/assets/1e332682-6df7-4229-b6f7-7ea5f9bf791d
 
 
+> ## 📖 底层开发文档
+>
+> 如果你想在这支笔上做**固件级开发**（刷写、替换系统、自制应用），从这里开始：
+>
+> - **[移交说明](docs/HANDOFF.md)** — 带什么走、怎么开始（5 分钟读完）
+> - **[开发指南](docs/DEVELOPMENT_GUIDE.md)** — 完整技术细节（硬件、分区、刷机、工具链）
+> - **[刷机实测记录](hardware-dump/recovery/FLASH_ATTEMPT_LOG.md)** — 踩过的坑和验证结果
+>
+> 关键事实：刷写通道已验证可用（`rkdeveloptool wlx`），12 个分区全部备份并可恢复。
+
 # Vibe Coding Wand · 搜狗糖猫词典笔 S10 (`TR205`) 极客改造开源套件
 
 > 将已停服的 **搜狗糖猫词典笔 S10 (`TR205` / `TMOS 1.5.1` / `RK3326 aarch64`)** **100% 零侵入原厂分区**地改造成 **Antigravity 无线 Vibe Coding 语音魔棒 + 120fps 光学笔鼠 + 桌宠「小反 Agy」HUD**；支持 2 秒一键切回原厂查词模式，并可在本地复活原厂已停服的「问百科（AI问答）」与「对话翻译」。  

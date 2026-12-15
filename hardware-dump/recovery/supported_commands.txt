@@ -1,0 +1,5 @@
+--update
+boot-recovery
+update_package
+wipe_all
+wipe_data
