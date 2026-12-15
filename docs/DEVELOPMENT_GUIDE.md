@@ -18,7 +18,7 @@
 | RAM | LPDDR3 1GB | 设备树 |
 | eMMC | SAMSUNG 7456MB / 15269888 sectors | `rkdeveloptool rfi` |
 | 内核模块 | **无 .ko 文件，102 个内建驱动** | `/sys/module/` |
-| ADB 序列号 | `5219423a8a93dc3f` | — |
+| ADB 序列号 | `<YOUR_DEVICE_SERIAL>` | — |
 
 ### 硬件清单
 
