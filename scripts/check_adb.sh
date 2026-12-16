@@ -37,7 +37,7 @@ if ! RESOLVED_ADB="$(find_adb)"; then
     chmod +x "$ADB_BIN"
     RESOLVED_ADB="$ADB_BIN"
   else
-    echo "[FAIL] adb not found. Please install android-platform-tools or place adb in tools/platform-tools/." >&2
+    echo "[FAIL] adb not found. Please install android-tools-adb / android-platform-tools." >&2
     exit 1
   fi
 fi
@@ -61,8 +61,7 @@ if [[ ${#ONLINE_SERIALS[@]} -eq 0 ]]; then
     USB_DUMP="$(ioreg -p IOUSB -l 2>/dev/null || true)"
     if grep -qiE "0x2207|8711" <<< "$USB_DUMP"; then
       echo "[HINT] Detected Rockchip USB device (VID_2207)." >&2
-      echo "       If the pen is still in MTP mode (PID 0x0001), open on pen:" >&2
-      echo "       设置 -> 关于本机 -> 连续快速点击「序列号」 -> 输入通用工程密码 741258963 -> 开启 ADB (PID 0x0011)." >&2
+      echo "       If still in MTP mode (PID 0x0001), on the pen: 设置 -> 关于本机 -> 连续点击「序列号」 -> 输入密码 741258963 -> 开启 ADB (PID 0x0011)." >&2
     fi
   fi
   echo "See docs/ADB_UNLOCK_GUIDE.md for full instructions." >&2
@@ -75,15 +74,11 @@ fi
 
 echo "[check_adb] Probing device $SERIAL ..."
 ARCH="$("$RESOLVED_ADB" -s "$SERIAL" shell "uname -m" | tr -d '\r\n')"
-HOOK_CHECK="$("$RESOLVED_ADB" -s "$SERIAL" shell "grep -c '/userdata/system/dicpen' /oem/bin/sg_launch.sh 2>/dev/null || echo 0" | tr -d '\r\n')"
-BT_MAC="$("$RESOLVED_ADB" -s "$SERIAL" shell "cat /tmp/vibewand_bt.mac 2>/dev/null || hciconfig hci0 2>/dev/null | grep 'BD Address' | awk '{print \$3}' || true" | tr -d '\r\n')"
+KERNEL="$("$RESOLVED_ADB" -s "$SERIAL" shell "uname -r" | tr -d '\r\n')"
+MODEL="$("$RESOLVED_ADB" -s "$SERIAL" shell "grep -m1 'model' /proc/device-tree/model 2>/dev/null | tr -d '\\0\\r\\n' || true" | tr -d '\r\n')"
 
 OK_BOOL="false"
-HOOK_BOOL="false"
-if [[ "$HOOK_CHECK" =~ ^[0-9]+$ ]] && [[ "$HOOK_CHECK" -gt 0 ]]; then
-  HOOK_BOOL="true"
-fi
-if [[ "$ARCH" == "aarch64" ]] && [[ "$HOOK_BOOL" == "true" ]]; then
+if [[ "$ARCH" == "aarch64" ]]; then
   OK_BOOL="true"
 fi
 
@@ -93,7 +88,12 @@ cat <<EOF
   "adb_exe": "$RESOLVED_ADB",
   "serial": "$SERIAL",
   "arch": "$ARCH",
-  "sg_launch_hook_present": $HOOK_BOOL,
-  "bt_mac": "$BT_MAC"
+  "kernel": "$KERNEL",
+  "model": "$MODEL"
 }
 EOF
+
+if [[ "$OK_BOOL" != "true" ]]; then
+  echo "[WARN] Expected aarch64 TR205 device, got arch=$ARCH" >&2
+  exit 3
+fi

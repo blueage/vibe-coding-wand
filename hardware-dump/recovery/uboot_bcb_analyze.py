@@ -7,10 +7,11 @@ ATF 在 0x800，uboot 在其后。字符串集中在 0x96e00+ 的 rodata。
 不依赖精确加载基址：对每个 ADRP 用"页面基址 + 低 12 位"得到**镜像内绝对偏移**，
 只要 ADRP 的 page 与 ADD 的 imm 拼出的地址落在镜像内，就认为命。
 """
-import struct, sys
+import os, struct, sys
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
 
-IMG = '/Users/zhangxin/Downloads/vibe_coding_wand/backups/p01_uboot.img'
+IMG = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    os.path.dirname(__file__), '..', '..', 'backups', 'p01_uboot.img')
 
 data = open(IMG, 'rb').read()
 SIZE = 0x100000

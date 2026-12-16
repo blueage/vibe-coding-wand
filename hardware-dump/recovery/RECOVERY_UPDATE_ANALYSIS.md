@@ -143,4 +143,4 @@ wipe data/factory reset
 - maskrom 进不去
 - 结果就是变砖
 
-当前状态（原厂系统完好 + VibeWand 可用 + 完整备份）是最优解。
+当前状态（原厂系统完好 + 完整备份）是最优解。

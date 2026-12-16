@@ -248,6 +248,8 @@ rkdeveloptool wlx userdata backups/adb_full/p10_userdata.img
 | 刷 userdata 分区 | ✅ 逐字节验证 | 2026-12-15 |
 | 恢复 userdata | ✅ 系统正常启动 | 2026-12-15 |
 | **刷 rootfs（改 /etc/version）** | ✅ **系统正常启动，内容确认** | 2026-12-15 |
+| **刷 rootfs（工厂自检 UI）** | ✅ **开机自检、默认 ADB，11 项检测通过** | 2026-12-16 |
+| **刷 boot（替换启动 logo）** | ✅ **两层开机画面显示正常** | 2026-12-16 |
 
 ### 自制 update.img 的结论
 
@@ -266,8 +268,10 @@ rkdeveloptool wlx userdata backups/adb_full/p10_userdata.img
 | `hardware-dump/recovery/FLASH_ATTEMPT_LOG.md` | 刷机实测完整记录 |
 | `hardware-dump/recovery/mk_update_img.py` | update.img 生成器 |
 | `hardware-dump/recovery/UBOOT_ANALYSIS.md` | uboot 反汇编（**结论已被推翻，见文首警告**） |
-| `docs/RESTORE_GUIDE.md` | 恢复出厂指南 |
-| `docs/ADB_UNLOCK_GUIDE.md` | ADB 解锁指南 |
+| `docs/RESTORE_GUIDE.md` | 原厂备份与恢复指南 |
+| `docs/ADB_UNLOCK_GUIDE.md` | 原机开启 ADB（通用工程密码 `741258963`） |
+| `docs/BOOT_SPLASH.md` | 开机画面两层替换说明 |
+| `factory-test/README.md` | 工厂自检 UI（11 项硬件检测） |
 
 ---
 

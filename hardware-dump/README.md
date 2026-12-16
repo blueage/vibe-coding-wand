@@ -4,7 +4,7 @@
 一旦刷机失败，这些信息无法从设备上重建。
 
 抓取日期：2026-12-15
-设备序列号：6014061010126691
+设备序列号：`<REDACTED_SERIAL>`
 
 ## 文件说明
 
@@ -60,7 +60,7 @@ eMMC 第 0 扇区 GPT
 
 ```
 storagemedia=emmc androidboot.storagemedia=emmc androidboot.mode=normal
-androidboot.serialno=6014061010126691 rw rootwait loglevel=9
+androidboot.serialno=<REDACTED_SERIAL> rw rootwait loglevel=9
 earlycon=uart8250,mmio32,0xff160000 swiotlb=1 console=ttyFIQ0
 root=PARTUUID=614e0000-0000 rootfstype=ext4
 snd_aloop.index=7 snd_aloop.use_raw_jiffies=1

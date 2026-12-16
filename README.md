@@ -1,145 +1,105 @@
-<p align="center">
-  <img src="./docs/images/cover.png" alt="Vibe Coding Wand 3D 样机封面" width="100%" />
-</p>
+# TR205 固件研究与刷机开发
 
+搜狗糖猫词典笔 S10（型号 `TR205`，Rockchip RK3326，aarch64，Linux 4.4.189）的固件研究、分区备份、刷机验证与工厂自检 UI 代码库。
 
-https://github.com/user-attachments/assets/1e332682-6df7-4229-b6f7-7ea5f9bf791d
-
-
-> ## 📖 底层开发文档
->
-> 如果你想在这支笔上做**固件级开发**（刷写、替换系统、自制应用），从这里开始：
->
-> - **[移交说明](docs/HANDOFF.md)** — 带什么走、怎么开始（5 分钟读完）
-> - **[开发指南](docs/DEVELOPMENT_GUIDE.md)** — 完整技术细节（硬件、分区、刷机、工具链）
-> - **[刷机实测记录](hardware-dump/recovery/FLASH_ATTEMPT_LOG.md)** — 踩过的坑和验证结果
->
-> 关键事实：刷写通道已验证可用（`rkdeveloptool wlx`），12 个分区全部备份并可恢复。
-
-# Vibe Coding Wand · 搜狗糖猫词典笔 S10 (`TR205`) 极客改造开源套件
-
-> 将已停服的 **搜狗糖猫词典笔 S10 (`TR205` / `TMOS 1.5.1` / `RK3326 aarch64`)** **100% 零侵入原厂分区**地改造成 **Antigravity 无线 Vibe Coding 语音魔棒 + 120fps 光学笔鼠 + 桌宠「小反 Agy」HUD**；支持 2 秒一键切回原厂查词模式，并可在本地复活原厂已停服的「问百科（AI问答）」与「对话翻译」。  
-> 现已同时支持 **Windows 10/11** 与 **macOS (Apple Silicon / Intel)**，并内置一键引导部署 Skill！
+> 本仓库已移除早期无线语音魔棒项目内容，只保留 TR205 固件/刷机/硬件研究相关资料。
 
 ---
 
-## 实机 3D 样机与功能界面一览
+## 快速开始
 
-> 下图基于自研高精 **Blender Cycles TR205 硬件 3D 样机** 与实机 `170×320` QtQuick OLED HUD 像素级合成，真实还原无线语音写码、充电动效、光学笔鼠与 1:1 同步审批体验。
+### 1. 原机开启 ADB（通用工程密码）
 
-<p align="center">
-  <img src="./docs/images/ui_showcase_core.png" alt="语音写码、120fps 光学笔鼠与 PC 端 1:1 审批样机展示" width="100%" />
-</p>
+1. 笔正常开机进入原厂系统。
+2. 打开 **设置 → 关于本机**。
+3. 连续快速点击 **「序列号」**，弹出 9 位数字密码键盘。
+4. 输入全机型通用工程密码：
 
-<p align="center">
-  <img src="./docs/images/ui_showcase_hud.png" alt="多模型实时额度、对话切换与 TR205 硬件微距" width="100%" />
-</p>
-
----
-
-## 核心特性与系统架构
-
-<p align="center">
-  <img src="./docs/images/feature_architecture.png" alt="Vibe Coding Wand 四层解耦架构图" width="100%" />
-</p>
-
-1. **零侵入双系统 + 真实 ADB 一键解锁（2 秒无损还原）**：
-   - 不拆机、不短接 MaskROM、不改动 `/oem` 与根分区；通过词典笔 **「设置 → 关于本机 → 连续点击序列号 → 通用密码 `741258963`」** 即可打开 `Root ADB`（`PID_0001` → `PID_0011`），利用原厂 `/oem/bin/sg_launch.sh` 预留钩子 `/userdata/system/dicpen` 挂载启动 `/userdata/vibewand/`；
-   - 随时运行 `flash_pen.ps1 -UninstallHook`（Windows）或 `bash ./scripts/flash_pen.sh --uninstall-hook`（macOS）即可恢复 100% 纯原厂。
-2. **零 API Key 直连 Antigravity（~50ms 本地语音 + 1:1 同步审批）**：
-   - **音量+** 按住写码：本地 `SenseVoiceSmall (int8)` 流式识别，安全注入焦点窗口；
-   - **音量-** 两种模式：一键切换为「Agent 对话 + 语音回复」或控制 Antigravity 原生 **Voice Mode 连续实时语音**；
-   - **PC 端真实审批 1:1 同步**：完全遵循 Antigravity 原生 **Turbo / Ask** 策略——不再由 Hook 擅自弹出虚假审批；Windows 下仅当 PC 端真实弹出 `Allow / Reject` 卡片时才 1:1 镜像到笔端，笔端点击即驱动 PC 端按钮，PC 端处理后笔端自动消隐；
-   - **6 页循环滑屏 HUD + 充电态动效**：全览 / 桌宠小反 / 多模型额度 / 对话切换 / 统计 / 设置，插拔电源 `1 秒` 内亮绿充电；
-   - **120fps 光学笔鼠**：压住笔尖激活 `OV7251` 光学追踪，支持双戳左键/拖拽、右键与触控屏滚轮。
-3. **跨平台支持矩阵（Windows & macOS）**：
-
-| 能力模块 | Windows 10 / 11 | macOS (Apple Silicon / Intel) |
-| :--- | :--- | :--- |
-| 笔端固件 (`vibewandd` / `penmoused` / `Main.qml`) | ✅ 完整支持 (`scripts/*.ps1`) | ✅ 完整支持 (`scripts/*.sh`) |
-| 本地 `SenseVoice` 语音写码 & Agent 对话 | ✅ `Win32 SendInput` + `Per-Monitor DPI v2` | ✅ `pbcopy` + `osascript` (需辅助功能 / macOS 27+「设备控制和数据访问」权限) |
-| 120fps 光学笔鼠 (`OV7251`) | ✅ `Win32 SendInput` 相对位移 | ✅ `CoreGraphics CGEvent` Retina 点位移 |
-| 多分辨率 / 高分屏焦点保护 | ✅ `4K` / `2K` / `1080p` / 多屏负数坐标 | ✅ CoreGraphics 逻辑点自适应 |
-| 无线连接通道 | ✅ Wi-Fi 局域网自动发现 + **Win32 经典蓝牙 SPP** | ✅ **Wi-Fi 局域网自动发现主力直连** |
-| PC 端审批 1:1 镜像 & Voice Mode 音频推流 | ✅ Win32 UIA 1:1 同步 + WASAPI Loopback | ⚠️ 由 macOS Antigravity 原生界面处理 |
-| Antigravity 侧边栏 3D 控制台 & Skill 引导 | ✅ 完整支持 | ✅ 完整支持 |
-
----
-
-## 按键定义与人体工学手势图解
-
-<p align="center">
-  <img src="./docs/images/feature_hardware_keys.png" alt="TR205 实体按键与手势定义图解" width="100%" />
-</p>
-
----
-
-## 快速安装（Windows / macOS 均支持）
-
-<p align="center">
-  <img src="./docs/images/feature_quickstart.png" alt="5 步极速部署流程与双平台对比" width="100%" />
-</p>
-
-### 方式一：配合附加 Skill 让 Antigravity 全程引导安装（推荐）
-1. 将本仓库中的 [skills/vibe-coding-wand-setup](./skills/vibe-coding-wand-setup) 复制到你的 Antigravity 全局技能目录 `~/.gemini/config/skills/`（Windows 与 macOS 路径相同，或放入工作区 `.agents/skills/`）；
-2. 新建对话对 Antigravity 说：**「帮我按照 vibe-coding-wand-setup 把我的搜狗糖猫 S10 词典笔改造成 Vibe Coding 魔棒」**，Agent 会自动识别你的系统（Windows/macOS），带你输入通用工程密码 **`741258963`** 开启 ADB、提取原厂备份、刷入固件并完成联调。
-
-### 方式二：手动 5 步终端一键部署
-
-#### Windows PowerShell
-```powershell
-# 1. 输入通用密码 741258963 开启词典笔 ADB 并探测设备（详见 docs\ADB_UNLOCK_GUIDE.md）
-powershell -ExecutionPolicy Bypass -File .\scripts\check_adb.ps1
-
-# 2. 【必做】全量备份你的这支词典笔原厂分区与配置（生成 backups\SHA256SUMS.txt）
-powershell -ExecutionPolicy Bypass -File .\scripts\backup_factory.ps1
-
-# 3. 推送预编译 Rust 固件 + QtQuick HUD + 双系统启动钩子
-powershell -ExecutionPolicy Bypass -File .\scripts\flash_pen.ps1
-
-# 4. 安装 Host Bridge 依赖、下载 SenseVoice 模型、构建并部署 Antigravity 插件
-powershell -ExecutionPolicy Bypass -File .\scripts\install_pc.ps1
-
-# 5. 分辨率/DPI & 端到端状态验真
-powershell -ExecutionPolicy Bypass -File .\scripts\verify_e2e.ps1
+```text
+741258963
 ```
 
-#### macOS Terminal (`zsh` / `bash`)
+5. 进入隐藏工程界面后打开 **USB 调试 / ADB 调试**。
+6. USB 设备 ID 从 `VID_2207&PID_0001`（MTP）变为 `VID_2207&PID_0011`（ADB Interface），默认即为 `uid=0(root)` Buildroot Shell。
+
+详细步骤和问题排查见 [docs/ADB_UNLOCK_GUIDE.md](docs/ADB_UNLOCK_GUIDE.md)。
+
+### 2. 进入 Loader 模式刷机
+
+```text
+关机 → 按住「音量+」不放 → USB 直连电脑（不经 Hub）→ 保持约 5 秒后松手
+```
+
+电脑端确认设备（期望 `VID 0x2207, PID 0x330d`）：
+
 ```bash
-# 1. 输入通用密码 741258963 开启词典笔 ADB 并探测设备
-bash ./scripts/check_adb.sh
-
-# 2. 【必做】全量备份原厂分区与配置（生成 backups/SHA256SUMS.txt）
-bash ./scripts/backup_factory.sh
-
-# 3. 推送预编译固件与 HUD
-bash ./scripts/flash_pen.sh
-
-# 4. 安装 Host Bridge 依赖、下载 SenseVoice 模型、生成 START_VIBE_WAND.command 并部署插件
-bash ./scripts/install_mac.sh
-
-# 5. 一键跳转「辅助功能 / 设备控制和数据访问（macOS 27+）」，点左下角 + 仅添加当前宿主页（如 /Applications/Antigravity.app）后验真
-open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-bash ./scripts/verify_e2e.sh
+rkdeveloptool ld
+rkdeveloptool ppt
 ```
+
+常用命令：
+
+```bash
+rkdeveloptool wlx <分区名> <镜像文件>   # 按分区名写入（推荐）
+rkdeveloptool wl <LBA> <镜像文件>       # 按 LBA 写入
+rkdeveloptool rl <LBA> <扇区数> <文件>  # 读取（仅前 32MB）
+rkdeveloptool rd                        # 重启设备
+```
+
+> ⚠️ 刷写前务必先完整备份原机分区。恢复命令见 [docs/RESTORE_GUIDE.md](docs/RESTORE_GUIDE.md)。
+> Loader 的 `rl` 只能可靠读取前 32MB，大分区请开机后通过 ADB 备份，写入不受此限制。
+
+### 3. 编译/部署工厂自检 UI
+
+```bash
+cd factory-test
+./build.sh
+adb push factorytestd FactoryTest.qml launch.sh /opt/factorytest/
+adb shell chmod +x /opt/factorytest/factorytestd /opt/factorytest/launch.sh
+```
+
+`launch.sh` 会在开机后拉起 `factorytestd` 与 QML 界面，并默认保证 ADB 开启。完整说明见 [factory-test/README.md](factory-test/README.md)。
+
+---
+
+## 文档索引
+
+| 文档 | 内容 |
+| :--- | :--- |
+| [docs/HANDOFF.md](docs/HANDOFF.md) | 项目现状、环境准备、刷机操作速查、迁移注意事项 |
+| [docs/DEVELOPMENT_GUIDE.md](docs/DEVELOPMENT_GUIDE.md) | 硬件事实、分区表、刷机能力、开发工具链、rootfs 修改 |
+| [docs/ADB_UNLOCK_GUIDE.md](docs/ADB_UNLOCK_GUIDE.md) | 原机开启 ADB 步骤与通用工程密码 |
+| [docs/RESTORE_GUIDE.md](docs/RESTORE_GUIDE.md) | 原厂分区备份校验与恢复手册 |
+| [docs/BOOT_SPLASH.md](docs/BOOT_SPLASH.md) | 开机画面两层替换（Weston 背景 + boot 分区 logo） |
+| [factory-test/README.md](factory-test/README.md) | 工厂自检 UI：按键/触摸/摄像头/灯光/MIC/扬声器/蓝牙/WiFi/电量/充电 |
+| [hardware-dump/README.md](hardware-dump/README.md) | 设备树、硬件清单、启动链路等硬件档案 |
+| [hardware-dump/recovery/FLASH_ATTEMPT_LOG.md](hardware-dump/recovery/FLASH_ATTEMPT_LOG.md) | 刷机通道实测记录与踩坑结论 |
 
 ---
 
 ## 目录结构
 
-| 目录 / 文件 | 说明 |
-| :--- | :--- |
-| `skills/vibe-coding-wand-setup/` | 面向普通用户的跨平台 Antigravity 引导安装 Skill（含分步流程、按键表、排障手册） |
-| `scripts/` | Windows (`*.ps1`) 与 macOS (`*.sh`) 探测/备份/刷写/安装/验真脚本 + `audit_oss_clean.py` |
-| `prebuilt/aarch64-musl/` | 已编译校验的静态 ARM64 二进制 `vibewandd`、`penmoused` 及 `SHA256SUMS.txt` |
-| `pen-daemon/` & `pen-mouse/` | 纯 Rust `std` 笔端守护进程与 `OV7251` 120fps 光学鼠标源码 |
-| `pen-ui/` & `pen-scripts/` | `320×170` QtQuick 2.7 (`Main.qml` / `PetAvatar.qml`) 与无损双系统启动脚本 `dicpen` |
-| `host-bridge/` | 跨平台守护服务（FastAPI + SenseVoice INT8 + Edge-TTS + Windows DPI v2 / UIA 1:1 审批同步 + macOS `pbcopy/osascript/CoreGraphics`） |
-| `agy-hooks/` & `agy-plugin/` | 生命周期 Hooks、订阅额度追踪与 Antigravity SEP-1865 3D 侧边栏插件源码 |
-| `sogou-revival/` | 搜狗停服协议逆向报告 [PROTOCOL_REPORT.md](./sogou-revival/PROTOCOL_REPORT.md) 与本地复活网关 |
-| `docs/` | [ADB_UNLOCK_GUIDE.md](./docs/ADB_UNLOCK_GUIDE.md)、[RESTORE_GUIDE.md](./docs/RESTORE_GUIDE.md)、[MULTI_RESOLUTION_DPI.md](./docs/MULTI_RESOLUTION_DPI.md) |
+```text
+.
+├── docs/                 # 开发、ADB、刷机恢复、开机画面文档
+├── factory-test/         # 工厂自检 UI（QML + C helper + 启动脚本）
+├── hardware-dump/        # 设备树、硬件信息、recovery/uboot 固件分析
+├── scripts/              # ADB 探测、原厂备份、迁移准备脚本
+└── backups/              # 原厂分区备份（已 gitignore，不随仓库分发）
+```
 
 ---
 
-## 开源许可
-本项目源码采用 [MIT License](./LICENSE) 开源；附带的搜狗词典笔原厂交互与停服复活仅限个人自有设备学习与研究恢复。请勿提交个人设备产生的 `backups/` 镜像、`host-bridge/config.json` 或 API 密钥至公开仓库。
+## 关键结论
+
+- **刷写通道可用**：Loader 模式下 `rkdeveloptool wlx <分区> <镜像>` 已验证，rootfs/boot 均可单独刷写。
+- **恢复能力**：可通过音量+ 进入 Loader 刷回原厂备份；MaskROM 按键组合未验证，刷写 uboot/trust 风险极高。
+- **OTA 不可取**：`rkupdate` 强制要求包含 `FlashBoot` loader 条目，无法只刷单个分区，不建议走 OTA。
+- **用户态兼容性**：原机为 Buildroot + glibc 2.29，自制程序建议使用 `musl-gcc -static` 静态编译。
+- **工厂自检**：`factory-test/` 提供 11 项硬件自检并默认开启 ADB，可固化进 rootfs 镜像 `/opt/factorytest/`。
+
+---
+
+## 许可
+
+[MIT License](LICENSE)

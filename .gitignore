@@ -1,28 +1,14 @@
-# Large downloaded/runtime assets & personal backups (never commit!)
+# 个人设备备份与原厂镜像（必须单独保存，切勿提交）
 backups/
 tools/
-host-bridge/models/
-host-bridge/config.json
-host-bridge/*.log
-agy-hooks/vibewand_quota.json
 *.log
+*.partial
+*.chunk
 
-# Build outputs & caches
+# 临时与构建缓存
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
-pen-daemon/target/
-pen-mouse/target/
-agy-plugin/node_modules/
-agy-plugin/plugin-dist/bin/
-agy-plugin/plugin-dist/hooks.json
-agy-plugin/plugin-dist/mcp_config.json
-agy-plugin/plugin-dist/rules/
-agy-plugin/blender/*.blend*
-agy-plugin/blender/renders/
-
-# User generated root launchers
-START_VIBE_WAND.bat
-*.tmp
 .DS_Store
+*.tmp

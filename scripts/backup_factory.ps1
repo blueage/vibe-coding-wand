@@ -40,7 +40,8 @@ $parts = @(
     @{ name = "p03_misc.img"; dev = "/dev/block/by-name/misc"; bs = ""; count = "" },
     @{ name = "p04_boot.img"; dev = "/dev/block/by-name/boot"; bs = ""; count = "" },
     @{ name = "p05_recovery.img"; dev = "/dev/block/by-name/recovery"; bs = ""; count = "" },
-    @{ name = "p06_backup.img"; dev = "/dev/block/by-name/backup"; bs = ""; count = "" }
+    @{ name = "p06_backup.img"; dev = "/dev/block/by-name/backup"; bs = ""; count = "" },
+    @{ name = "p07_oem.img"; dev = "/dev/block/by-name/oem"; bs = ""; count = "" }
 )
 
 & $AdbExe -s $Serial shell "fdisk -l /dev/mmcblk1 2>/dev/null || cat /proc/partitions" | Out-File -FilePath (Join-Path $BakDir "partition_table.txt") -Encoding utf8

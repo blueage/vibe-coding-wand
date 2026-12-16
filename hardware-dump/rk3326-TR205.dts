@@ -7,7 +7,7 @@
     interrupt-parent = <0x1>;
     model = "Rockchip rk3326 evb lpddr3 v10 board for linux";
     name = [00];
-    serial-number = "6014061010126691";
+    serial-number = "REDACTED_SERIAL";
     __symbols__ {
         CLUSTER_SLEEP = "/cpus/idle-states/cluster-sleep";
         CPU_SLEEP = "/cpus/idle-states/cpu-sleep";
@@ -438,7 +438,7 @@
         status = "okay";
     };
     chosen {
-        bootargs = "storagemedia=emmc androidboot.storagemedia=emmc androidboot.mode=normal  androidboot.slot_suffix= androidboot.serialno=6014061010126691  rw rootwait loglevel=9 earlycon=uart8250,mmio32,0xff160000 swiotlb=1 console=ttyFIQ0 root=PARTUUID=614e0000-0000 rootfstype=ext4 snd_aloop.index=7 snd_aloop.use_raw_jiffies=1";
+        bootargs = "storagemedia=emmc androidboot.storagemedia=emmc androidboot.mode=normal  androidboot.slot_suffix= androidboot.serialno=REDACTED_SERIAL  rw rootwait loglevel=9 earlycon=uart8250,mmio32,0xff160000 swiotlb=1 console=ttyFIQ0 root=PARTUUID=614e0000-0000 rootfstype=ext4 snd_aloop.index=7 snd_aloop.use_raw_jiffies=1";
         name = "chosen";
     };
     cif-new@ff490000 {

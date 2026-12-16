@@ -43,7 +43,7 @@ foreach ($line in $devLines) {
 
 if ($onlineSerials.Count -eq 0) {
     Write-Host "[FAIL] No authorized TR205 device found via ADB." -ForegroundColor Red
-    Write-Host "Please follow docs\ADB_UNLOCK_GUIDE.md to enable ADB on the pen and verify Windows USB driver." -ForegroundColor Yellow
+    Write-Host "Follow docs\ADB_UNLOCK_GUIDE.md: on pen 设置 -> 关于本机 -> 连续点击「序列号」 -> 输入密码 741258963 -> 开启 ADB (PID 0x0011)." -ForegroundColor Yellow
     exit 2
 }
 
@@ -53,14 +53,19 @@ if (-not $Serial) {
 
 Write-Host "[check_adb] Probing device $Serial ..." -ForegroundColor Cyan
 $arch = (& $AdbExe -s $Serial shell "uname -m").Trim()
-$hookCheck = (& $AdbExe -s $Serial shell "grep -c '/userdata/system/dicpen' /oem/bin/sg_launch.sh 2>/dev/null || echo 0").Trim()
-$btMac = (& $AdbExe -s $Serial shell "cat /tmp/vibewand_bt.mac 2>/dev/null || hciconfig hci0 2>/dev/null | grep 'BD Address' | awk '{print \$3}' || true").Trim()
+$kernel = (& $AdbExe -s $Serial shell "uname -r").Trim()
+$model = (& $AdbExe -s $Serial shell "grep -m1 'model' /proc/device-tree/model 2>/dev/null | tr -d '\0\r\n' || true").Trim()
 
 [PSCustomObject]@{
-    ok = ($arch -eq "aarch64" -and [int]$hookCheck -gt 0)
+    ok = ($arch -eq "aarch64")
     adb_exe = $AdbExe
     serial = $Serial
     arch = $arch
-    sg_launch_hook_present = ([int]$hookCheck -gt 0)
-    bt_mac = $btMac
+    kernel = $kernel
+    model = $model
 } | ConvertTo-Json -Depth 3
+
+if ($arch -ne "aarch64") {
+    Write-Host "[WARN] Expected aarch64 TR205 device, got arch=$arch" -ForegroundColor Yellow
+    exit 3
+}
