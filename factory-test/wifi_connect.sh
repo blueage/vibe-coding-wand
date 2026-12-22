@@ -14,7 +14,15 @@ log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
 }
 
-[ -f "$CONF" ] || { log "missing $CONF"; exit 0; }
+if [ ! -f "$CONF" ]; then
+    mkdir -p "$(dirname "$CONF")" 2>/dev/null || true
+    cat > "$CONF" <<'CONF_EOF'
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+country=CN
+CONF_EOF
+    log "created minimal $CONF"
+fi
 
 # Serialize concurrent invocations (boot + resume).
 i=0

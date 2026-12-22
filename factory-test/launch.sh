@@ -115,8 +115,9 @@ fi
 
 # Ensure WiFi client connection (waits for wlan0 module load; idempotent)
 WIFI_SCRIPT=${FT_DIR}/wifi_connect.sh
-if [ -x "$WIFI_SCRIPT" ]; then
-    "$WIFI_SCRIPT" >/tmp/factorytest_wifi_launch.log 2>&1 &
+if [ -f "$WIFI_SCRIPT" ]; then
+    chmod +x "$WIFI_SCRIPT" 2>/dev/null || true
+    /bin/sh "$WIFI_SCRIPT" >/tmp/factorytest_wifi_launch.log 2>&1 &
 fi
 
 echo "[factorytest] launcher started $(date) backend=${UI_BACKEND}" >/tmp/factorytest_launch.log

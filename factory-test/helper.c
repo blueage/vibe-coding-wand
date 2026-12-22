@@ -142,17 +142,17 @@ static void volume_set_level(int v) {
     if (v > 99) v = 99;
     char arg[32];
     snprintf(arg, sizeof(arg), "%d,%d", v, v);
-    char *argv[] = { "amixer", "-c", "0", "cset", "numid=4", arg, NULL };
+    char *argv[] = { "amixer", "-c", "0", "cset", "name=MasterP Volume", arg, NULL };
     run_cmd(argv);
 }
 
 static void mixer_capture_mic(void) {
-    char *argv[] = { "amixer", "-c", "0", "cset", "numid=2", "1", NULL };
+    char *argv[] = { "amixer", "-c", "0", "cset", "name=Capture MIC Path", "1", NULL };
     run_cmd(argv);
 }
 
 static void mixer_playback_spk(void) {
-    char *argv1[] = { "amixer", "-c", "0", "cset", "numid=1", "2", NULL };
+    char *argv1[] = { "amixer", "-c", "0", "cset", "name=Playback Path", "2", NULL };
     run_cmd(argv1);
     pthread_mutex_lock(&g_vol_mu);
     int v = g_volume;
@@ -180,7 +180,7 @@ static void volume_init(void) {
     pthread_mutex_lock(&g_vol_mu);
     g_volume = v;
     pthread_mutex_unlock(&g_vol_mu);
-    volume_set_level(v);
+    mixer_playback_spk();
 }
 
 static void volume_adjust(int delta) {
@@ -583,6 +583,9 @@ static void speaker_request(void);
 static void bt_start(void);
 static void bt_scan_start(void);
 static void wifi_start(void);
+static void wifi_connect_start(const char *ssid, const char *password, int secure, int saved);
+static void wifi_disconnect_start(void);
+static void wifi_forget_start(const char *ssid);
 
 static void do_poweroff(void) {
     broadcastf("{\"type\":\"poweroff_status\",\"ok\":true,\"message\":\"正在关机...\"}");
@@ -595,6 +598,69 @@ static void do_poweroff(void) {
     char *a3[] = { "poweroff", "-f", NULL };
     run_cmd(a3);
     broadcastf("{\"type\":\"poweroff_status\",\"ok\":false,\"message\":\"关机失败\"}");
+}
+
+static pthread_mutex_t g_adb_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_adb_busy = 0;
+
+static int adb_on_file_present(void) {
+    struct stat st;
+    return stat(ADP_ON_FILE, &st) == 0;
+}
+
+static int adb_adbd_running(void) {
+    char out[64] = {0};
+    char *pa[] = { "pidof", "adbd", NULL };
+    run_capture(pa, out, sizeof(out), 1500);
+    return out[0] != 0;
+}
+
+static void adb_sync_marker(int running) {
+    if (running) {
+        FILE *f = fopen(ADP_ON_FILE, "w");
+        if (f) fclose(f);
+    } else {
+        unlink(ADP_ON_FILE);
+    }
+}
+
+static void *adb_toggle_thread(void *arg) {
+    int enable = (int)(intptr_t)arg;
+    char *argv_on[] = { "/etc/init.d/S50usbdevice", "start", "adb_on", NULL };
+    char *argv_off[] = { "/etc/init.d/S50usbdevice", "start", "adb_off", NULL };
+    run_cmd(enable ? argv_on : argv_off);
+    sleep_ms(150);
+    int running = adb_adbd_running();
+    int ok = enable ? (running != 0) : (running == 0);
+    adb_sync_marker(running);
+    broadcastf("{\"type\":\"adb_state\",\"on\":%s,\"ok\":%s,\"message\":\"%s\"}",
+               running ? "true" : "false", ok ? "true" : "false",
+               ok ? (running ? "ADB 已开启" : "ADB 已关闭")
+                  : (enable ? "ADB 开启失败" : "ADB 关闭失败"));
+    pthread_mutex_lock(&g_adb_mu);
+    g_adb_busy = 0;
+    pthread_mutex_unlock(&g_adb_mu);
+    return NULL;
+}
+
+static void adb_set_start(int enable) {
+    pthread_mutex_lock(&g_adb_mu);
+    if (g_adb_busy) {
+        pthread_mutex_unlock(&g_adb_mu);
+        return;
+    }
+    g_adb_busy = 1;
+    pthread_mutex_unlock(&g_adb_mu);
+    pthread_t th;
+    if (pthread_create(&th, NULL, adb_toggle_thread, (void *)(intptr_t)enable) == 0) {
+        pthread_detach(th);
+    } else {
+        pthread_mutex_lock(&g_adb_mu);
+        g_adb_busy = 0;
+        pthread_mutex_unlock(&g_adb_mu);
+        broadcastf("{\"type\":\"adb_state\",\"on\":%s,\"ok\":false,\"message\":\"ADB 切换失败\"}",
+                   adb_on_file_present() ? "true" : "false");
+    }
 }
 
 static void handle_command(const char *msg) {
@@ -619,12 +685,32 @@ static void handle_command(const char *msg) {
         mic_request_playback();
     } else if (strcmp(type, "speaker_test") == 0) {
         speaker_request();
+    } else if (strcmp(type, "speaker_route") == 0) {
+        mixer_playback_spk();
     } else if (strcmp(type, "bt_start") == 0) {
         bt_start();
     } else if (strcmp(type, "bt_scan") == 0) {
         bt_scan_start();
     } else if (strcmp(type, "wifi_start") == 0) {
         wifi_start();
+    } else if (strcmp(type, "wifi_connect") == 0) {
+        char wssid[128] = "", wpass[128] = "";
+        int wsecure = 1, wsaved = 0;
+        json_get_int(msg, "secure", &wsecure);
+        json_get_int(msg, "saved", &wsaved);
+        if (json_get_string(msg, "ssid", wssid, sizeof(wssid)) == 0 && wssid[0]) {
+            json_get_string(msg, "password", wpass, sizeof(wpass));
+            wifi_connect_start(wssid, wpass, wsecure, wsaved);
+        }
+    } else if (strcmp(type, "wifi_disconnect") == 0) {
+        wifi_disconnect_start();
+    } else if (strcmp(type, "wifi_forget") == 0) {
+        char fssid[128] = "";
+        if (json_get_string(msg, "ssid", fssid, sizeof(fssid)) == 0 && fssid[0])
+            wifi_forget_start(fssid);
+    } else if (strcmp(type, "adb_set") == 0) {
+        int v = 0;
+        if (json_get_int(msg, "enabled", &v) == 0) adb_set_start(v ? 1 : 0);
     } else if (strcmp(type, "poweroff") == 0) {
         do_poweroff();
     } else if (strcmp(type, "hermes_record_start") == 0) {
@@ -1035,10 +1121,11 @@ static void screen_suspend_locked(const char *reason) {
             reason, ok, LOCKED_SLEEP_SECS);
     fflush(stderr);
     {
-        char *wa[] = { "/opt/factorytest/wifi_connect.sh", NULL };
+        char *wa[] = { "/bin/sh", "/opt/factorytest/wifi_connect.sh", NULL };
         spawn_background(wa, "/tmp/factorytest_wifi_launch.log");
     }
     hermes_net_resume();
+    mixer_playback_spk();
     broadcast_lock_state();
     if (!ok) sleep_ms(20);
     else sleep_ms(150);
@@ -3289,21 +3376,175 @@ static void bt_scan_start(void) {
     else g_bt_scan_busy = 0;
 }
 
+#define WIFI_MAX_NETS 24
+
+static int wpa_cli_run(char *const args[], char *out, size_t outsz, int timeout_ms) {
+    char *argv[16];
+    int n = 0;
+    argv[n++] = "wpa_cli";
+    argv[n++] = "-i";
+    argv[n++] = "wlan0";
+    for (int i = 0; args[i] && n < 15; i++) argv[n++] = args[i];
+    argv[n] = NULL;
+    return run_capture(argv, out, outsz, timeout_ms);
+}
+
+static void wpa_quote(const char *src, char *dst, size_t cap) {
+    if (cap < 3) { if (cap) dst[0] = 0; return; }
+    size_t o = 0;
+    dst[o++] = '"';
+    for (const char *p = src; *p && o + 3 < cap; p++) {
+        if (*p == '"' || *p == '\\') dst[o++] = '\\';
+        dst[o++] = *p;
+    }
+    dst[o++] = '"';
+    dst[o] = 0;
+}
+
+static int wifi_wpa_available(void) {
+    return access("/var/run/wpa_supplicant/wlan0", F_OK) == 0;
+}
+
+static void wifi_ensure_wpa(void) {
+    if (wifi_wpa_available()) return;
+    const char *conf = "/userdata/cfg/wpa_supplicant.conf";
+    if (access(conf, F_OK) != 0) {
+        char *a_mk[] = { "mkdir", "-p", "/userdata/cfg", NULL };
+        run_cmd(a_mk);
+        write_file_str(conf, "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\ncountry=CN\n");
+    }
+    char *a_mk2[] = { "mkdir", "-p", "/var/run/wpa_supplicant", NULL };
+    run_cmd(a_mk2);
+    char *a_rm[] = { "rm", "-f", "/var/run/wpa_supplicant/wlan0", NULL };
+    run_cmd(a_rm);
+    char *a_ws[] = { "wpa_supplicant", "-B", "-i", "wlan0", "-c", (char *)conf,
+                     "-D", "nl80211,wext", "-f", "/tmp/wpa.log", NULL };
+    run_cmd(a_ws);
+    for (int i = 0; i < 30 && !wifi_wpa_available(); i++) sleep_ms(100);
+}
+
+static void wifi_current_ssid(char *out, size_t n) {
+    if (n) out[0] = 0;
+    if (!wifi_wpa_available()) return;
+    char buf[2048];
+    char *args[] = { "status", NULL };
+    if (wpa_cli_run(args, buf, sizeof(buf), 1500) != 0) return;
+    char *p = buf;
+    while (*p) {
+        char *e = strchr(p, '\n');
+        if (!e) e = p + strlen(p);
+        size_t l = (size_t)(e - p);
+        while (l > 0 && (p[l - 1] == '\r' || p[l - 1] == ' ')) l--;
+        if (l > 5 && strncmp(p, "ssid=", 5) == 0) {
+            size_t cp = l - 5;
+            if (cp >= n) cp = n ? n - 1 : 0;
+            memcpy(out, p + 5, cp);
+            if (n) out[cp] = 0;
+            return;
+        }
+        p = *e ? e + 1 : e;
+    }
+}
+
+static int wifi_saved_ssids(char saved[][64], int max) {
+    int ns = 0;
+    if (!wifi_wpa_available()) return 0;
+    char buf[4096];
+    char *args[] = { "list_networks", NULL };
+    if (wpa_cli_run(args, buf, sizeof(buf), 1500) != 0) return 0;
+    char *p = buf;
+    while (*p) {
+        char *e = strchr(p, '\n');
+        if (!e) e = p + strlen(p);
+        char line[256];
+        size_t l = (size_t)(e - p);
+        if (l > sizeof(line) - 1) l = sizeof(line) - 1;
+        memcpy(line, p, l);
+        line[l] = 0;
+        if (l > 0 && line[l - 1] == '\r') line[l - 1] = 0;
+        if (line[0] >= '0' && line[0] <= '9') {
+            char *t1 = strchr(line, '\t');
+            if (t1) {
+                char *t2 = strchr(t1 + 1, '\t');
+                size_t sl = t2 ? (size_t)(t2 - (t1 + 1)) : strlen(t1 + 1);
+                if (sl > 0 && ns < max) {
+                    if (sl > 63) sl = 63;
+                    memcpy(saved[ns], t1 + 1, sl);
+                    saved[ns][sl] = 0;
+                    ns++;
+                }
+            }
+        }
+        p = *e ? e + 1 : e;
+    }
+    return ns;
+}
+
+static int wifi_find_network(const char *ssid) {
+    if (!wifi_wpa_available()) return -1;
+    char buf[4096];
+    char *args[] = { "list_networks", NULL };
+    if (wpa_cli_run(args, buf, sizeof(buf), 1500) != 0) return -1;
+    char *p = buf;
+    while (*p) {
+        char *e = strchr(p, '\n');
+        if (!e) e = p + strlen(p);
+        char line[256];
+        size_t l = (size_t)(e - p);
+        if (l > sizeof(line) - 1) l = sizeof(line) - 1;
+        memcpy(line, p, l);
+        line[l] = 0;
+        if (l > 0 && line[l - 1] == '\r') line[l - 1] = 0;
+        if (line[0] >= '0' && line[0] <= '9') {
+            char *t1 = strchr(line, '\t');
+            if (t1 && strncmp(t1 + 1, ssid, strlen(ssid)) == 0) {
+                char *t2 = strchr(t1 + 1, '\t');
+                if (!t2 || (size_t)(t2 - (t1 + 1)) == strlen(ssid)) {
+                    int id = atoi(line);
+                    if (id >= 0) return id;
+                }
+            }
+        }
+        p = *e ? e + 1 : e;
+    }
+    return -1;
+}
+
+static void wifi_scan_add(char ssids[][64], int *sigs, int *secs, int *nn,
+                          const char *ssid, int sig, int sec) {
+    if (!ssid || !ssid[0]) return;
+    for (int i = 0; i < *nn; i++) {
+        if (strcmp(ssids[i], ssid) == 0) {
+            if (sig > sigs[i]) sigs[i] = sig;
+            if (sec) secs[i] = 1;
+            return;
+        }
+    }
+    if (*nn >= WIFI_MAX_NETS) return;
+    snprintf(ssids[*nn], 64, "%s", ssid);
+    sigs[*nn] = sig;
+    secs[*nn] = sec ? 1 : 0;
+    (*nn)++;
+}
+
 static void *wifi_scan_thread(void *arg) {
     (void)arg;
     broadcastf("{\"type\":\"wifi_status\",\"scanning\":true}");
     char *a_up[] = { "ip", "link", "set", "wlan0", "up", NULL };
     run_cmd(a_up);
-    char out[8192];
+    wifi_ensure_wpa();
+    static char out[16384];
+    out[0] = 0;
     char *args[] = { "iw", "dev", "wlan0", "scan", NULL };
     int rc = run_capture(args, out, sizeof(out), 10000);
     char mac[64] = "";
     read_file_str("/sys/class/net/wlan0/address", mac, sizeof(mac));
 
-    char ssids[8][64];
-    int sigs[8];
+    char ssids[WIFI_MAX_NETS][64];
+    int sigs[WIFI_MAX_NETS];
+    int secs[WIFI_MAX_NETS];
     int nn = 0;
-    int in_block = 0, has_ssid = 0, cur_sig = 0;
+    int in_block = 0, has_ssid = 0, cur_sig = 0, cur_sec = 0;
     char cur_ssid[64] = "";
     char *p = out;
     while (*p) {
@@ -3319,22 +3560,12 @@ static void *wifi_scan_thread(void *arg) {
         while (*s == ' ' || *s == '\t') s++;
 
         if (strncmp(s, "BSS ", 4) == 0) {
-            if (in_block && has_ssid && cur_ssid[0]) {
-                int found = -1;
-                for (int i = 0; i < nn; i++) {
-                    if (strcmp(ssids[i], cur_ssid) == 0) { found = i; break; }
-                }
-                if (found >= 0) {
-                    if (cur_sig > sigs[found]) sigs[found] = cur_sig;
-                } else if (nn < 8) {
-                    snprintf(ssids[nn], sizeof(ssids[nn]), "%s", cur_ssid);
-                    sigs[nn] = cur_sig;
-                    nn++;
-                }
-            }
+            if (in_block && has_ssid && cur_ssid[0])
+                wifi_scan_add(ssids, sigs, secs, &nn, cur_ssid, cur_sig, cur_sec);
             in_block = 1;
             has_ssid = 0;
             cur_sig = 0;
+            cur_sec = 0;
             cur_ssid[0] = 0;
         } else if (in_block) {
             if (strncmp(s, "signal:", 7) == 0) {
@@ -3344,25 +3575,46 @@ static void *wifi_scan_thread(void *arg) {
                 if (*ss == ' ') ss++;
                 snprintf(cur_ssid, sizeof(cur_ssid), "%s", ss);
                 has_ssid = 1;
+            } else if (strstr(s, "capability:") && strstr(s, "Privacy")) {
+                cur_sec = 1;
+            } else if (strncmp(s, "RSN:", 4) == 0 || strncmp(s, "WPA:", 4) == 0) {
+                cur_sec = 1;
             }
         }
         p = *e ? e + 1 : e;
     }
-    if (in_block && has_ssid && cur_ssid[0]) {
-        int found = -1;
-        for (int i = 0; i < nn; i++) {
-            if (strcmp(ssids[i], cur_ssid) == 0) { found = i; break; }
+    if (in_block && has_ssid && cur_ssid[0])
+        wifi_scan_add(ssids, sigs, secs, &nn, cur_ssid, cur_sig, cur_sec);
+
+    char saved[WIFI_MAX_NETS][64];
+    int nsaved = wifi_saved_ssids(saved, WIFI_MAX_NETS);
+    char cur_connected[64] = "";
+    wifi_current_ssid(cur_connected, sizeof(cur_connected));
+
+    int is_saved[WIFI_MAX_NETS];
+    int is_conn[WIFI_MAX_NETS];
+    for (int i = 0; i < nn; i++) {
+        is_saved[i] = 0;
+        is_conn[i] = 0;
+        for (int j = 0; j < nsaved; j++) {
+            if (strcmp(ssids[i], saved[j]) == 0) { is_saved[i] = 1; break; }
         }
-        if (found >= 0) {
-            if (cur_sig > sigs[found]) sigs[found] = cur_sig;
-        } else if (nn < 8) {
-            snprintf(ssids[nn], sizeof(ssids[nn]), "%s", cur_ssid);
-            sigs[nn] = cur_sig;
-            nn++;
+        if (cur_connected[0] && strcmp(ssids[i], cur_connected) == 0) is_conn[i] = 1;
+    }
+    /* sort by signal descending */
+    for (int i = 0; i < nn; i++) {
+        for (int j = i + 1; j < nn; j++) {
+            if (sigs[j] > sigs[i]) {
+                int ts = sigs[i]; sigs[i] = sigs[j]; sigs[j] = ts;
+                int tsec = secs[i]; secs[i] = secs[j]; secs[j] = tsec;
+                int tsv = is_saved[i]; is_saved[i] = is_saved[j]; is_saved[j] = tsv;
+                int tcn = is_conn[i]; is_conn[i] = is_conn[j]; is_conn[j] = tcn;
+                char tmp[64]; memcpy(tmp, ssids[i], 64); memcpy(ssids[i], ssids[j], 64); memcpy(ssids[j], tmp, 64);
+            }
         }
     }
 
-    char buf[2048];
+    static char buf[16384];
     size_t pos = 0;
     if (rc == -2 || (rc != 0 && nn == 0)) {
         pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
@@ -3374,14 +3626,18 @@ static void *wifi_scan_thread(void *arg) {
     }
     pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
         "{\"type\":\"wifi_status\",\"scanning\":false,\"ok\":true,"
-        "\"mac\":\"%s\",\"count\":%d,\"networks\":[", mac, nn);
+        "\"mac\":\"%s\",\"connected_ssid\":", mac);
+    pos = jappend_quoted(buf, sizeof(buf), pos, cur_connected);
+    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+        ",\"count\":%d,\"networks\":[", nn);
     for (int i = 0; i < nn; i++) {
-        if (i > 0 && pos + 1 < sizeof(buf)) buf[pos++] = ',';
+        if (pos >= sizeof(buf) - 180) break;
+        if (i > 0) buf[pos++] = ',';
         pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "{\"ssid\":");
         pos = jappend_quoted(buf, sizeof(buf), pos, ssids[i]);
         pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
-            ",\"signal\":%d}", sigs[i]);
-        if (pos >= sizeof(buf) - 2) break;
+            ",\"signal\":%d,\"secure\":%d,\"saved\":%d,\"connected\":%d}",
+            sigs[i], secs[i], is_saved[i], is_conn[i]);
     }
     snprintf(buf + pos, sizeof(buf) - pos, "]}");
     ws_send_text(buf);
@@ -3395,6 +3651,374 @@ static void wifi_start(void) {
     pthread_t th;
     if (pthread_create(&th, NULL, wifi_scan_thread, NULL) == 0) pthread_detach(th);
     else g_wifi_busy = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* WiFi connect: wpa_cli provisioning + DHCP, persisted by save_config */
+/* ------------------------------------------------------------------ */
+
+static volatile int g_wifi_connect_busy = 0;
+
+typedef struct WifiConnectReq {
+    char ssid[128];
+    char pass[128];
+    int secure;
+    int saved;
+} WifiConnectReq;
+
+static void wifi_connect_emit(const char *state, const char *ssid,
+                              const char *message, const char *ip) {
+    char buf[1024];
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+                            "{\"type\":\"wifi_connect_status\",\"state\":\"%s\",\"ssid\":", state);
+    pos = jappend_quoted(buf, sizeof(buf), pos, ssid ? ssid : "");
+    if (message && message[0]) {
+        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, ",\"message\":");
+        pos = jappend_quoted(buf, sizeof(buf), pos, message);
+    }
+    if (ip && ip[0]) {
+        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, ",\"ip\":");
+        pos = jappend_quoted(buf, sizeof(buf), pos, ip);
+    }
+    snprintf(buf + pos, sizeof(buf) - pos, "}");
+    ws_send_text(buf);
+}
+
+static int wpa_set(const char *id, const char *key, const char *val) {
+    char *args[] = { "set_network", (char *)id, (char *)key, (char *)val, NULL };
+    char out[512];
+    int rc = wpa_cli_run(args, out, sizeof(out), 1500);
+    if (rc != 0 || strstr(out, "FAIL") || strstr(out, "FAILED")) return -1;
+    return 0;
+}
+
+static void *wifi_connect_thread(void *arg) {
+    WifiConnectReq *req = (WifiConnectReq *)arg;
+    char err[192] = "";
+    char out[1024];
+    wifi_connect_emit("connecting", req->ssid, NULL, NULL);
+    wifi_ensure_wpa();
+
+    int net_id = wifi_find_network(req->ssid);
+    int added = 0;
+    char idbuf[16];
+    if (net_id < 0) {
+        char *a_add[] = { "add_network", NULL };
+        out[0] = 0;
+        if (wpa_cli_run(a_add, out, sizeof(out), 2000) != 0) {
+            snprintf(err, sizeof(err), "无法写入 WiFi 配置");
+            goto fail;
+        }
+        int id = -1;
+        char *p = out;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (*p >= '0' && *p <= '9') {
+                char *endp = NULL;
+                long v = strtol(p, &endp, 10);
+                if (endp && (*endp == '\0' || *endp == '\r' || *endp == '\n')) { id = (int)v; break; }
+                p = endp;
+            } else {
+                while (*p && *p != '\n') p++;
+            }
+        }
+        if (id < 0) {
+            snprintf(err, sizeof(err), "无法创建 WiFi 配置");
+            goto fail;
+        }
+        net_id = id;
+        added = 1;
+    }
+    snprintf(idbuf, sizeof(idbuf), "%d", net_id);
+
+    char qssid[300], qpass[300];
+    wpa_quote(req->ssid, qssid, sizeof(qssid));
+    if (wpa_set(idbuf, "ssid", qssid) != 0) {
+        snprintf(err, sizeof(err), "设置 WiFi 名称失败");
+        goto fail_remove;
+    }
+    if (req->pass[0]) {
+        if (strlen(req->pass) < 8 || strlen(req->pass) > 63) {
+            snprintf(err, sizeof(err), "密码长度需为 8~63 位");
+            goto fail_remove;
+        }
+        wpa_quote(req->pass, qpass, sizeof(qpass));
+        if (wpa_set(idbuf, "psk", qpass) != 0 ||
+            wpa_set(idbuf, "key_mgmt", "WPA-PSK") != 0 ||
+            wpa_set(idbuf, "proto", "WPA RSN") != 0 ||
+            wpa_set(idbuf, "pairwise", "CCMP TKIP") != 0 ||
+            wpa_set(idbuf, "group", "CCMP TKIP") != 0) {
+            snprintf(err, sizeof(err), "设置 WiFi 密码失败");
+            goto fail_remove;
+        }
+    } else if (!req->saved) {
+        if (wpa_set(idbuf, "key_mgmt", "NONE") != 0) {
+            snprintf(err, sizeof(err), "设置开放网络失败");
+            goto fail_remove;
+        }
+    }
+    wpa_set(idbuf, "priority", "10");
+    wpa_set(idbuf, "scan_ssid", "1");
+    {
+        char *a_en[] = { "enable_network", idbuf, NULL };
+        wpa_cli_run(a_en, out, sizeof(out), 1500);
+        char *a_sel[] = { "select_network", idbuf, NULL };
+        if (wpa_cli_run(a_sel, out, sizeof(out), 1500) != 0) {
+            snprintf(err, sizeof(err), "无法选择 WiFi 网络");
+            goto fail_remove;
+        }
+    }
+
+    int assoc = 0;
+    char last_state[64] = "";
+    long long deadline = now_ms() + 22000;
+    while (!g_stop && now_ms() < deadline) {
+        char st[2048];
+        st[0] = 0;
+        char *a_st[] = { "status", NULL };
+        if (wpa_cli_run(a_st, st, sizeof(st), 1500) == 0) {
+            char *p = st;
+            while (*p) {
+                char *e = strchr(p, '\n');
+                if (!e) e = p + strlen(p);
+                if (strncmp(p, "wpa_state=", 10) == 0) {
+                    size_t l = (size_t)(e - (p + 10));
+                    if (l > 63) l = 63;
+                    memcpy(last_state, p + 10, l);
+                    last_state[l] = 0;
+                    if (l > 0 && last_state[l - 1] == '\r') last_state[l - 1] = 0;
+                    if (strcmp(last_state, "COMPLETED") == 0) assoc = 1;
+                    break;
+                }
+                p = *e ? e + 1 : e;
+            }
+        }
+        if (assoc) break;
+        sleep_ms(300);
+    }
+    if (!assoc) {
+        if (strcmp(last_state, "4WAY_HANDSHAKE") == 0)
+            snprintf(err, sizeof(err), "密码错误或认证失败");
+        else
+            snprintf(err, sizeof(err), "连接失败（密码错误、信号弱或超时）");
+        goto fail_remove;
+    }
+
+    {
+        char *a_save[] = { "save_config", NULL };
+        wpa_cli_run(a_save, out, sizeof(out), 2000);
+    }
+    char *a_flush[] = { "ip", "addr", "flush", "dev", "wlan0", NULL };
+    run_cmd(a_flush);
+    {
+        char *a_wc[] = { "/bin/sh", "/opt/factorytest/wifi_connect.sh", NULL };
+        run_capture(a_wc, out, sizeof(out), 32000);
+    }
+    char ip[32] = "";
+    int conn = wifi_read_ip(ip, sizeof(ip));
+    if (!conn) {
+        long long ip_deadline = now_ms() + 6000;
+        while (!g_stop && now_ms() < ip_deadline) {
+            sleep_ms(400);
+            conn = wifi_read_ip(ip, sizeof(ip));
+            if (conn) break;
+        }
+    }
+    if (!conn) {
+        snprintf(err, sizeof(err), "已连接但获取 IP 失败，请重试");
+        goto fail_remove;
+    }
+    pthread_mutex_lock(&g_wifi_mu);
+    g_wifi_conn = 1;
+    snprintf(g_wifi_ip, sizeof(g_wifi_ip), "%s", ip);
+    pthread_mutex_unlock(&g_wifi_mu);
+    broadcastf("{\"type\":\"wifi_link\",\"connected\":1,\"ip\":\"%s\"}", ip);
+    wifi_connect_emit("ok", req->ssid, NULL, ip);
+    hermes_net_wake();
+    trigger_battery_upload();
+    free(req);
+    g_wifi_connect_busy = 0;
+    return NULL;
+
+fail_remove:
+    if (added) {
+        char *a_rm[] = { "remove_network", idbuf, NULL };
+        wpa_cli_run(a_rm, out, sizeof(out), 1500);
+    }
+    {
+        char *a_rec[] = { "reconfigure", NULL };
+        wpa_cli_run(a_rec, out, sizeof(out), 1500);
+    }
+fail:
+    wifi_connect_emit("fail", req->ssid, err[0] ? err : "连接失败", NULL);
+    free(req);
+    g_wifi_connect_busy = 0;
+    return NULL;
+}
+
+static void wifi_connect_start(const char *ssid, const char *password, int secure, int saved) {
+    if (g_wifi_connect_busy || g_stop) {
+        wifi_connect_emit("fail", ssid, "正在连接其他网络，请稍候", NULL);
+        return;
+    }
+    if (!ssid || !ssid[0] || strlen(ssid) > 64) {
+        wifi_connect_emit("fail", ssid ? ssid : "", "WiFi 名称无效", NULL);
+        return;
+    }
+    if (password && strlen(password) > 64) {
+        wifi_connect_emit("fail", ssid, "密码过长", NULL);
+        return;
+    }
+    WifiConnectReq *req = (WifiConnectReq *)calloc(1, sizeof(*req));
+    if (!req) {
+        wifi_connect_emit("fail", ssid, "内存不足", NULL);
+        return;
+    }
+    snprintf(req->ssid, sizeof(req->ssid), "%s", ssid);
+    if (password) snprintf(req->pass, sizeof(req->pass), "%s", password);
+    req->secure = secure ? 1 : 0;
+    req->saved = saved ? 1 : 0;
+    g_wifi_connect_busy = 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, wifi_connect_thread, req) == 0) {
+        pthread_detach(th);
+    } else {
+        g_wifi_connect_busy = 0;
+        free(req);
+        wifi_connect_emit("fail", ssid, "启动连接线程失败", NULL);
+    }
+}
+
+static void *wifi_disconnect_thread(void *arg) {
+    (void)arg;
+    char out[1024];
+    char cur[64] = "";
+    wifi_current_ssid(cur, sizeof(cur));
+    int id = cur[0] ? wifi_find_network(cur) : -1;
+    {
+        char *a_disc[] = { "disconnect", NULL };
+        wpa_cli_run(a_disc, out, sizeof(out), 2000);
+    }
+    if (id >= 0) {
+        char idbuf[16];
+        snprintf(idbuf, sizeof(idbuf), "%d", id);
+        char *a_dis[] = { "disable_network", idbuf, NULL };
+        wpa_cli_run(a_dis, out, sizeof(out), 1500);
+    }
+    {
+        char *a_flush[] = { "ip", "addr", "flush", "dev", "wlan0", NULL };
+        run_cmd(a_flush);
+    }
+    pthread_mutex_lock(&g_wifi_mu);
+    g_wifi_conn = 0;
+    g_wifi_ip[0] = 0;
+    pthread_mutex_unlock(&g_wifi_mu);
+    broadcastf("{\"type\":\"wifi_link\",\"connected\":0,\"ip\":\"\"}");
+    wifi_connect_emit("disconnected", cur, "已断开 WiFi", NULL);
+    g_wifi_connect_busy = 0;
+    return NULL;
+}
+
+static void wifi_disconnect_start(void) {
+    if (g_wifi_connect_busy || g_stop) {
+        wifi_connect_emit("fail", "", "正在处理其他 WiFi 操作", NULL);
+        return;
+    }
+    g_wifi_connect_busy = 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, wifi_disconnect_thread, NULL) == 0) {
+        pthread_detach(th);
+    } else {
+        g_wifi_connect_busy = 0;
+        wifi_connect_emit("fail", "", "启动断开线程失败", NULL);
+    }
+}
+
+typedef struct WifiForgetReq {
+    char ssid[128];
+} WifiForgetReq;
+
+static void wifi_forget_emit(const char *state, const char *ssid, const char *message) {
+    char buf[768];
+    size_t pos = 0;
+    pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+                            "{\"type\":\"wifi_forget_status\",\"state\":\"%s\",\"ssid\":", state);
+    pos = jappend_quoted(buf, sizeof(buf), pos, ssid ? ssid : "");
+    if (message && message[0]) {
+        pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, ",\"message\":");
+        pos = jappend_quoted(buf, sizeof(buf), pos, message);
+    }
+    snprintf(buf + pos, sizeof(buf) - pos, "}");
+    ws_send_text(buf);
+}
+
+static void *wifi_forget_thread(void *arg) {
+    WifiForgetReq *req = (WifiForgetReq *)arg;
+    char out[1024];
+    char cur[64] = "";
+    wifi_current_ssid(cur, sizeof(cur));
+    int id = wifi_find_network(req->ssid);
+    if (id < 0) {
+        wifi_forget_emit("fail", req->ssid, "未找到该已保存网络");
+        free(req);
+        g_wifi_connect_busy = 0;
+        return NULL;
+    }
+    int was_conn = cur[0] && strcmp(cur, req->ssid) == 0;
+    char idbuf[16];
+    snprintf(idbuf, sizeof(idbuf), "%d", id);
+    if (was_conn) {
+        char *a_disc[] = { "disconnect", NULL };
+        wpa_cli_run(a_disc, out, sizeof(out), 2000);
+    }
+    char *a_rm[] = { "remove_network", idbuf, NULL };
+    int rc = wpa_cli_run(a_rm, out, sizeof(out), 2000);
+    if (rc != 0 || strstr(out, "FAIL")) {
+        wifi_forget_emit("fail", req->ssid, "删除已保存网络失败");
+        free(req);
+        g_wifi_connect_busy = 0;
+        return NULL;
+    }
+    {
+        char *a_save[] = { "save_config", NULL };
+        wpa_cli_run(a_save, out, sizeof(out), 2000);
+    }
+    if (was_conn) {
+        char *a_flush[] = { "ip", "addr", "flush", "dev", "wlan0", NULL };
+        run_cmd(a_flush);
+        pthread_mutex_lock(&g_wifi_mu);
+        g_wifi_conn = 0;
+        g_wifi_ip[0] = 0;
+        pthread_mutex_unlock(&g_wifi_mu);
+        broadcastf("{\"type\":\"wifi_link\",\"connected\":0,\"ip\":\"\"}");
+    }
+    wifi_forget_emit("ok", req->ssid, was_conn ? "已忘记并断开 WiFi" : "已忘记该网络");
+    free(req);
+    g_wifi_connect_busy = 0;
+    return NULL;
+}
+
+static void wifi_forget_start(const char *ssid) {
+    if (g_wifi_connect_busy || g_stop) {
+        wifi_forget_emit("fail", ssid, "正在处理其他 WiFi 操作");
+        return;
+    }
+    WifiForgetReq *req = (WifiForgetReq *)calloc(1, sizeof(*req));
+    if (!req) {
+        wifi_forget_emit("fail", ssid, "内存不足");
+        return;
+    }
+    snprintf(req->ssid, sizeof(req->ssid), "%s", ssid);
+    g_wifi_connect_busy = 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, wifi_forget_thread, req) == 0) {
+        pthread_detach(th);
+    } else {
+        g_wifi_connect_busy = 0;
+        free(req);
+        wifi_forget_emit("fail", ssid, "启动忘记线程失败");
+    }
 }
 
 static void *power_thread(void *arg) {

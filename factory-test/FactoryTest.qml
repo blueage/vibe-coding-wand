@@ -1,12 +1,13 @@
 import QtQuick 2.7
 import QtWebSockets 1.0
+import QtMultimedia 5.9
 
 Rectangle {
     id: root
     // Native EGLFS portrait canvas (170x320). Weston wrapper overrides to 320x170 + rotation 90.
     width: 170
     height: 320
-    color: "#06070A"
+    color: "#000000"
 
     property int portraitRotation: 0
     Component.onCompleted: console.log("TR205 UI geometry " + width + "x" + height +
@@ -19,7 +20,7 @@ Rectangle {
     readonly property string familyBold: fontSansBold.status === FontLoader.Ready ? fontSansBold.name : familySans
     readonly property string familyEmoji: fontEmojiReg.status === FontLoader.Ready ? fontEmojiReg.name : "Noto Emoji"
 
-    readonly property color colBg: "#06070A"
+    readonly property color colBg: "#000000"
     readonly property color colCard: "#11161F"
     readonly property color colCardHi: "#1A2230"
     readonly property color colBorder: "#202736"
@@ -34,8 +35,11 @@ Rectangle {
     readonly property color colRedBg: "#381519"
 
     property string page: "home"
+    property string wifiParent: "settings"
     property bool wsConnected: false
     property bool adbOn: false
+    property bool adbBusy: false
+    property bool aboutVideoFull: false
     property bool powerConfirm: false
     property bool poweringOff: false
     property string powerMsg: ""
@@ -78,8 +82,6 @@ Rectangle {
     property string spkState: "idle"
     property string btState: "idle"
     property string wifiState: "idle"
-    property string batState: "idle"
-    property string chgState: "idle"
 
     readonly property int passCount:
         (keysState === "pass" ? 1 : 0) +
@@ -90,11 +92,9 @@ Rectangle {
         (micState === "pass" ? 1 : 0) +
         (spkState === "pass" ? 1 : 0) +
         (btState === "pass" ? 1 : 0) +
-        (wifiState === "pass" ? 1 : 0) +
-        (batState === "pass" ? 1 : 0) +
-        (chgState === "pass" ? 1 : 0)
+        (wifiState === "pass" ? 1 : 0)
 
-    readonly property bool allPass: passCount === 11
+    readonly property bool allPass: passCount === 9
 
     // Key test state
     property bool kUpDown: false
@@ -147,19 +147,35 @@ Rectangle {
     property string btMsg: ""
     property var btDevices: []
 
-    // WiFi state
+    // WiFi state (management page)
     property bool wifiScanning: false
     property string wifiMac: ""
     property string wifiMsg: ""
     property var wifiNets: []
+    property var wifiSavedNets: []
+    property var wifiOtherNets: []
+    property string wifiCurrentSsid: ""
+    property string wifiConnectState: "idle"
+    property string wifiConnectSsid: ""
+    property string wifiConnectMsg: ""
+    property bool wifiConnectSaved: false
+    property bool wifiConnectSecure: false
+    property bool wifiPassOpen: false
+    property string wifiPassSsid: ""
+    property string wifiPassText: ""
+    property string wifiPassPage: "abc"
+    property string wifiPassError: ""
 
-    // Battery / charger state
+    // Battery / charger state (shown in the top status bar)
     property int batCapacity: -1
     property string batStatus: ""
-    property real batVoltage: -1
-    property real batCurrent: -1
     property bool usbOnline: false
     property bool acOnline: false
+    readonly property bool batCharging: root.usbOnline || root.acOnline || root.batStatus === "Charging"
+    readonly property color batColor: root.batCapacity < 0
+        ? root.colMuted
+        : (root.batCharging ? root.colGreen
+            : (root.batCapacity <= 15 ? root.colRed : root.colText))
     property bool wifiConnected: false
     property string wifiIp: ""
 
@@ -173,8 +189,6 @@ Rectangle {
         if (which === "speaker") return spkState;
         if (which === "bt") return btState;
         if (which === "wifi") return wifiState;
-        if (which === "battery") return batState;
-        if (which === "charge") return chgState;
         if (which === "hermes") return root.hermesState === "idle" ? "idle" : "hermes";
         return "idle";
     }
@@ -189,8 +203,6 @@ Rectangle {
         else if (which === "speaker") spkState = val;
         else if (which === "bt") btState = val;
         else if (which === "wifi") wifiState = val;
-        else if (which === "battery") batState = val;
-        else if (which === "charge") chgState = val;
     }
 
     function colorFor(st) {
@@ -498,10 +510,160 @@ Rectangle {
         return "按住说话，松开发送 · 下划锁定 · 上划取消";
     }
 
+    function wifiSplitNets(list) {
+        var sav = [], oth = [];
+        if (list) {
+            for (var i = 0; i < list.length; i++) {
+                var n = list[i];
+                if (n.saved || n.connected) sav.push(n);
+                else oth.push(n);
+            }
+        }
+        root.wifiSavedNets = sav;
+        root.wifiOtherNets = oth;
+    }
+
+    function wifiBars(sig) {
+        var s = Number(sig || -100);
+        if (s >= -55) return 4;
+        if (s >= -67) return 3;
+        if (s >= -78) return 2;
+        return 1;
+    }
+
+    function wifiRefresh() {
+        if (root.wifiScanning || root.wifiConnectState === "connecting") return;
+        root.wifiState = "pending";
+        root.wifiMsg = "正在扫描 WiFi...";
+        root.wifiNets = [];
+        root.wifiSavedNets = [];
+        root.wifiOtherNets = [];
+        root.wsSend({"type": "wifi_start"});
+    }
+
+    function wifiConnectNet(n) {
+        if (!n || n.connected) return;
+        if (root.wifiConnectState === "connecting" || root.wifiScanning) return;
+        root.wifiConnectSsid = String(n.ssid || "");
+        root.wifiConnectSaved = !!(n.saved || n.connected);
+        root.wifiConnectSecure = !!n.secure;
+        root.wifiConnectState = "connecting";
+        root.wifiConnectMsg = "正在连接 " + n.ssid + "...";
+        root.wifiPassError = "";
+        root.wsSend({"type": "wifi_connect", "ssid": String(n.ssid || ""),
+                     "password": "", "secure": root.wifiConnectSecure ? 1 : 0,
+                     "saved": root.wifiConnectSaved ? 1 : 0});
+    }
+
+    function wifiDisconnectNet() {
+        if (root.wifiConnectState === "connecting") return;
+        root.wifiConnectState = "connecting";
+        root.wifiConnectMsg = "正在断开...";
+        root.wsSend({"type": "wifi_disconnect"});
+    }
+
+    function wifiForgetNet(n) {
+        if (!n || !n.ssid || root.wifiConnectState === "connecting") return;
+        root.wifiConnectSsid = String(n.ssid);
+        root.wifiConnectState = "connecting";
+        root.wifiConnectMsg = "正在忘记 " + n.ssid + "...";
+        root.wsSend({"type": "wifi_forget", "ssid": String(n.ssid)});
+    }
+
+    function wifiSelectNet(n) {
+        if (!n || n.connected) return;
+        if (root.wifiConnectState === "connecting") return;
+        if (n.saved || !n.secure) {
+            root.wifiConnectNet(n);
+        } else {
+            root.wifiPassSsid = String(n.ssid || "");
+            root.wifiPassText = "";
+            root.wifiPassPage = "abc";
+            root.wifiPassError = "";
+            root.wifiPassOpen = true;
+        }
+    }
+
+    function wifiPassDots() {
+        var s = "";
+        for (var i = 0; i < root.wifiPassText.length; i++) s += "*";
+        return s;
+    }
+
+    function wifiKeyLabels() {
+        var lo = ["q","w","e","r","t","y","u","i","o","p","a","s","d","f","g","h","j","k","l","z","x","c","v","b","n","m","-","_","@","."];
+        if (root.wifiPassPage === "sym")
+            return ["1","2","3","4","5","6","7","8","9","0","!","@","#","$","%","^","&","*","(",")","-","_","+","=",":",";","/","?",",","'"];
+        if (root.wifiPassPage === "ABC") {
+            var up = [];
+            for (var i = 0; i < lo.length; i++) up.push(lo[i].toUpperCase());
+            return up;
+        }
+        return lo;
+    }
+
+    function wifiPassAppend(ch) {
+        if (root.wifiConnectState === "connecting") return;
+        if (root.wifiPassText.length >= 64) return;
+        root.wifiPassText += ch;
+        root.wifiPassError = "";
+    }
+
+    function wifiPassBackspace() {
+        if (root.wifiConnectState === "connecting") return;
+        if (root.wifiPassText.length > 0)
+            root.wifiPassText = root.wifiPassText.substring(0, root.wifiPassText.length - 1);
+    }
+
+    function wifiBottomLabel(k) {
+        if (k === "case") return (root.wifiPassPage === "abc") ? "Aa" : "abc";
+        if (k === "sym") return (root.wifiPassPage === "sym") ? "abc" : "123";
+        if (k === "del") return "删";
+        if (k === "space") return "空格";
+        return "连接";
+    }
+
+    function wifiBottomAction(k) {
+        if (root.wifiConnectState === "connecting") return;
+        if (k === "case") {
+            root.wifiPassPage = (root.wifiPassPage === "abc") ? "ABC" : "abc";
+        } else if (k === "sym") {
+            root.wifiPassPage = (root.wifiPassPage === "sym") ? "abc" : "sym";
+        } else if (k === "del") {
+            root.wifiPassBackspace();
+        } else if (k === "space") {
+            root.wifiPassAppend(" ");
+        } else if (k === "ok") {
+            root.wifiSubmitPassword();
+        }
+    }
+
+    function wifiSubmitPassword() {
+        if (root.wifiConnectState === "connecting") return;
+        if (root.wifiPassText.length < 8) {
+            root.wifiPassError = "密码至少 8 位";
+            return;
+        }
+        root.wifiConnectSsid = root.wifiPassSsid;
+        root.wifiConnectSaved = false;
+        root.wifiConnectSecure = true;
+        root.wifiConnectState = "connecting";
+        root.wifiConnectMsg = "正在连接 " + root.wifiPassSsid + "...";
+        root.wifiPassError = "";
+        root.wsSend({"type": "wifi_connect", "ssid": root.wifiPassSsid,
+                     "password": root.wifiPassText, "secure": 1, "saved": 0});
+    }
+
     function wsSend(obj) {
         if (ws.status === WebSocket.Open) {
             ws.sendTextMessage(JSON.stringify(obj));
         }
+    }
+
+    function toggleAdb() {
+        if (root.adbBusy) return;
+        root.adbBusy = true;
+        root.wsSend({"type": "adb_set", "enabled": root.adbOn ? 0 : 1});
     }
 
     function pad2(n) {
@@ -516,7 +678,7 @@ Rectangle {
     }
 
     function syncLockEnable(p) {
-        wsSend({"type": "lock_enable", "enabled": (p === "keys" || root.hermesBusy) ? 0 : 1});
+        wsSend({"type": "lock_enable", "enabled": (p === "keys" || p === "about" || root.hermesBusy) ? 0 : 1});
     }
 
     function setLocked(v, autoMs) {
@@ -534,7 +696,7 @@ Rectangle {
         if (!was) {
             root.powerConfirm = false;
             root.powerMsg = "";
-            if (root.page === "camera" || root.page === "mic") root.openPage("home");
+            if (root.page === "camera" || root.page === "mic" || root.page === "about") root.openPage("home");
             root.updateClock();
         }
         var ms = Number(autoMs !== undefined ? autoMs : 0);
@@ -547,7 +709,26 @@ Rectangle {
         }
     }
 
+    function goBack() {
+        if (root.aboutVideoFull) {
+            root.aboutVideoFull = false;
+            return;
+        }
+        var p = root.page;
+        if (p === "settings") root.openPage("home");
+        else if (p === "factory" || p === "dev" || p === "about") root.openPage("settings");
+        else if (p === "wifi") root.openPage(root.wifiParent);
+        else if (p === "hermes") root.openPage("home");
+        else root.openPage("factory");
+    }
+
     function openPage(p) {
+        if (p === "wifi" && (root.page === "settings" || root.page === "factory"))
+            root.wifiParent = root.page;
+        if (root.page === "about" && p !== "about") {
+            root.aboutVideoFull = false;
+            aboutVideo.pause();
+        }
         if (root.page === "camera" && p !== "camera") wsSend({"type": "camera_stop"});
         if (root.page === "mic" && p !== "mic") wsSend({"type": "mic_stop"});
         if (root.page === "hermes" && p !== "hermes" && root.hermesState === "recording") {
@@ -561,6 +742,7 @@ Rectangle {
             wsSend({"type": "led", "brightness": 0});
         }
         root.page = p;
+        if (p !== "wifi") root.wifiPassOpen = false;
         if (p === "hermes") {
             if (root.hermesState === "error" && !root.hermesBusy &&
                 (root.hermesError.indexOf("网络") >= 0 ||
@@ -574,7 +756,10 @@ Rectangle {
         }
         root.syncLockEnable(p);
 
-        if (p === "camera") {
+        if (p === "about") {
+            root.aboutVideoFull = false;
+            aboutVideo.play();
+        } else if (p === "camera") {
             root.camState = "pending";
             root.camFrames = 0;
             root.camFps = 0;
@@ -614,14 +799,12 @@ Rectangle {
             if (!root.btReady) root.btMsg = "正在初始化蓝牙...";
             wsSend({"type": "bt_start"});
         } else if (p === "wifi") {
-            root.wifiState = "pending";
-            root.wifiMsg = "正在扫描 WiFi...";
-            root.wifiNets = [];
-            wsSend({"type": "wifi_start"});
-        } else if (p === "battery") {
-            if (root.batState === "idle" || root.batState === "fail") root.batState = "pending";
-        } else if (p === "charge") {
-            if (root.chgState === "idle" || root.chgState === "fail") root.chgState = "pending";
+            root.wifiConnectState = "idle";
+            root.wifiConnectMsg = "";
+            root.wifiConnectSsid = "";
+            root.wifiPassOpen = false;
+            root.wifiPassError = "";
+            root.wifiRefresh();
         }
     }
 
@@ -655,6 +838,7 @@ Rectangle {
 
         if (msg.type === "hello" || msg.type === "status") {
             root.adbOn = !!msg.adb;
+            root.adbBusy = false;
             if (msg.led !== undefined) root.ledBrightness = Number(msg.led);
             if (msg.locked !== undefined) root.setLocked(!!msg.locked, msg.auto_sleep_ms);
             if (msg.wifi !== undefined) {
@@ -692,6 +876,63 @@ Rectangle {
         if (msg.type === "wifi_link") {
             root.wifiConnected = !!msg.connected;
             root.wifiIp = (msg.ip !== undefined) ? String(msg.ip) : "";
+            if (!root.wifiConnected) root.wifiCurrentSsid = "";
+            return;
+        }
+
+        if (msg.type === "wifi_connect_status") {
+            var wst = String(msg.state || "");
+            var wss = String(msg.ssid || "");
+            if (wss.length > 0) root.wifiConnectSsid = wss;
+            root.wifiConnectState = wst;
+            if (wst === "connecting") {
+                root.wifiConnectMsg = "正在连接 " + wss + "...";
+            } else if (wst === "ok") {
+                var wip = String(msg.ip || "");
+                root.wifiConnected = true;
+                root.wifiIp = wip;
+                root.wifiCurrentSsid = wss;
+                root.wifiConnectMsg = "已连接 " + wss + (wip.length > 0 ? " · " + wip : "");
+                root.wifiPassOpen = false;
+                root.wifiPassError = "";
+                root.wifiState = "pass";
+                if (root.page === "wifi") root.wsSend({"type": "wifi_start"});
+            } else if (wst === "fail") {
+                var wem = String(msg.message || "连接失败");
+                root.wifiConnectMsg = wem;
+                if (root.wifiPassOpen) {
+                    root.wifiPassError = wem;
+                } else if (root.wifiConnectSaved && root.wifiConnectSecure && wss.length > 0) {
+                    root.wifiPassSsid = wss;
+                    root.wifiPassText = "";
+                    root.wifiPassPage = "abc";
+                    root.wifiPassError = wem;
+                    root.wifiPassOpen = true;
+                }
+            } else if (wst === "disconnected") {
+                root.wifiConnected = false;
+                root.wifiIp = "";
+                root.wifiCurrentSsid = "";
+                root.wifiConnectState = "idle";
+                root.wifiConnectMsg = String(msg.message || "已断开 WiFi");
+                if (root.page === "wifi") root.wsSend({"type": "wifi_start"});
+            }
+            return;
+        }
+
+        if (msg.type === "wifi_forget_status") {
+            var fst = String(msg.state || "");
+            var fss = String(msg.ssid || "");
+            root.wifiConnectState = (fst === "ok") ? "ok" : "fail";
+            root.wifiConnectMsg = String(msg.message || (fst === "ok" ? "已忘记该网络" : "忘记网络失败"));
+            if (fst === "ok") {
+                if (root.wifiCurrentSsid === fss) {
+                    root.wifiConnected = false;
+                    root.wifiIp = "";
+                    root.wifiCurrentSsid = "";
+                }
+                if (root.page === "wifi") root.wsSend({"type": "wifi_start"});
+            }
             return;
         }
 
@@ -832,7 +1073,10 @@ Rectangle {
                 root.wifiMsg = "正在扫描 WiFi...";
                 if (root.wifiState !== "pass") root.wifiState = "pending";
             } else if (msg.ok) {
+                if (msg.connected_ssid !== undefined)
+                    root.wifiCurrentSsid = String(msg.connected_ssid || "");
                 root.wifiNets = msg.networks ? msg.networks : [];
+                root.wifiSplitNets(root.wifiNets);
                 if (root.wifiNets.length > 0) {
                     root.wifiMsg = "发现 " + root.wifiNets.length + " 个网络";
                     root.wifiState = "pass";
@@ -842,6 +1086,8 @@ Rectangle {
                 }
             } else {
                 root.wifiNets = [];
+                root.wifiSavedNets = [];
+                root.wifiOtherNets = [];
                 root.wifiMsg = (msg.error !== undefined) ? String(msg.error) : "WiFi 扫描失败";
                 root.wifiState = "fail";
             }
@@ -1026,22 +1272,18 @@ Rectangle {
             return;
         }
 
+        if (msg.type === "adb_state") {
+            root.adbOn = !!msg.on;
+            root.adbBusy = false;
+            if (msg.message !== undefined) console.log("TR205 adb_state=" + msg.message);
+            return;
+        }
+
         if (msg.type === "power_status") {
             root.batCapacity = Number(msg.capacity !== undefined ? msg.capacity : -1);
             root.batStatus = (msg.status !== undefined) ? String(msg.status) : "";
-            root.batVoltage = Number(msg.voltage !== undefined ? msg.voltage : -1);
-            root.batCurrent = Number(msg.current !== undefined ? msg.current : -1);
             root.usbOnline = (msg.usb_online === 1);
             root.acOnline = (msg.ac_online === 1);
-            if (root.page === "battery") {
-                if (msg.ok) root.batState = "pass";
-                else if (root.batState !== "pass") root.batState = "fail";
-            }
-            if (root.page === "charge") {
-                var charging = root.usbOnline || root.acOnline || root.batStatus === "Charging";
-                if (charging) root.chgState = "pass";
-                else if (root.chgState !== "pass") root.chgState = "pending";
-            }
             return;
         }
 
@@ -1145,10 +1387,10 @@ Rectangle {
         // ------------------------------------------------------------------
         Rectangle {
             id: topBar
-            visible: root.page !== "hermes"
+            visible: root.page !== "hermes" && !root.aboutVideoFull
             x: 0; y: 0
             width: 170; height: 40
-            color: "#090B10"
+            color: "#000000"
             z: 100
 
             Rectangle {
@@ -1157,40 +1399,20 @@ Rectangle {
                 color: "#181E2B"
             }
 
-            Rectangle {
-                id: backBtn
-                visible: root.page !== "home"
-                x: 0; y: 0
-                width: 58; height: 40
-                radius: 0
-                color: backTouch.pressed ? "#263042" : root.colCardHi
-                border.width: 1
-                border.color: root.colBorder
-                z: 1
-                Text {
-                    anchors.centerIn: parent
-                    text: "‹ 返回"
-                    color: root.colText
-                    font.family: root.familyBold
-                    font.pixelSize: 11
-                }
-                MouseArea {
-                    id: backTouch
-                    anchors.fill: parent
-                    // Trigger immediately on touch-down: more responsive and
-                    // tolerant of slight finger movement / edge taps.
-                    onPressed: root.openPage("home")
-                }
-            }
-
             Text {
-                x: root.page === "home" ? 8 : 62
+                x: 8
+                width: 100
+                elide: Text.ElideRight
                 anchors.verticalCenter: parent.verticalCenter
                 font.family: root.familyBold
                 font.pixelSize: 10
                 color: root.colText
                 text: {
-                    if (root.page === "home") return "TR205 工厂自检";
+                    if (root.page === "home") return "Rick C-137";
+                    if (root.page === "settings") return "设置";
+                    if (root.page === "factory") return "工厂测试";
+                    if (root.page === "dev") return "开发者模式";
+                    if (root.page === "about") return "关于";
                     if (root.page === "keys") return "按键测试";
                     if (root.page === "switch") return "微动开关";
                     if (root.page === "touch") return "触摸屏测试";
@@ -1199,25 +1421,76 @@ Rectangle {
                     if (root.page === "mic") return "麦克风测试";
                     if (root.page === "speaker") return "扬声器测试";
                     if (root.page === "bt") return "蓝牙测试";
-                    if (root.page === "wifi") return "WiFi 测试";
-                    if (root.page === "battery") return "电池电量";
-                    if (root.page === "charge") return "充电状态";
+                    if (root.page === "wifi") return "WiFi 管理";
                     if (root.page === "hermes") return "Hermes 助手";
                     return "";
                 }
             }
 
-            Rectangle {
-                x: 132; y: 12
-                width: 34; height: 16
-                radius: 4
-                color: root.adbOn ? root.colGreenBg : root.colRedBg
-                border.width: 1
-                border.color: root.adbOn ? root.colGreen : root.colRed
+            // Stock-style battery level + charging indicator (top right)
+            Item {
+                id: topBattery
+                x: 113; y: 0
+                width: 55; height: 40
+
+                Canvas {
+                    id: chargeBolt
+                    x: 0; y: 13
+                    width: 7; height: 14
+                    visible: root.batCharging
+                    antialiasing: true
+                    property color ink: root.batColor
+                    onInkChanged: requestPaint()
+                    onVisibleChanged: requestPaint()
+                    Component.onCompleted: requestPaint()
+                    onPaint: {
+                        var ctx = getContext("2d");
+                        ctx.clearRect(0, 0, width, height);
+                        if (!visible) return;
+                        ctx.beginPath();
+                        ctx.moveTo(4.2, 0);
+                        ctx.lineTo(0, 8.2);
+                        ctx.lineTo(2.8, 8.2);
+                        ctx.lineTo(1.8, 14);
+                        ctx.lineTo(7.0, 5.4);
+                        ctx.lineTo(3.9, 5.4);
+                        ctx.closePath();
+                        ctx.fillStyle = ink;
+                        ctx.fill();
+                    }
+                }
+
+                Rectangle {
+                    x: 8; y: 13.5
+                    width: 24; height: 13
+                    radius: 2.5
+                    color: "transparent"
+                    border.width: 1.3
+                    border.color: root.batColor
+
+                    Rectangle {
+                        x: 2.0; y: 2.0
+                        width: root.batCapacity > 0
+                            ? Math.max(1.2, 20 * Math.min(100, root.batCapacity) / 100)
+                            : 0
+                        height: 9.0
+                        radius: 1.2
+                        color: root.batColor
+                    }
+                }
+                Rectangle {
+                    x: 32.2; y: 17.5
+                    width: 2.2; height: 5
+                    radius: 1
+                    color: root.batColor
+                }
                 Text {
-                    anchors.centerIn: parent
-                    text: root.adbOn ? "ADB 开" : "ADB 关"
-                    color: root.adbOn ? root.colGreen : root.colRed
+                    x: 35; y: 0
+                    width: 20; height: 40
+                    horizontalAlignment: Text.AlignRight
+                    verticalAlignment: Text.AlignVCenter
+                    text: root.batCapacity >= 0 ? (root.batCapacity + "%") : "--%"
+                    color: root.batColor
                     font.family: root.familyBold
                     font.pixelSize: 8
                 }
@@ -1225,11 +1498,285 @@ Rectangle {
         }
 
         // ------------------------------------------------------------------
-        // Home page
+        // Home page (Hermes + Settings only)
         // ------------------------------------------------------------------
         Item {
             id: homePage
             visible: root.page === "home"
+            x: 0; y: 40
+            width: 170; height: 280
+
+            Rectangle {
+                x: 10; y: 26
+                width: 150; height: 102
+                radius: 14
+                color: hermesTouch.pressed ? "#12354D" : "#0D2638"
+                border.width: 1
+                border.color: root.hermesNetReady ? "#1E6B8C" : "#25384A"
+
+                Rectangle {
+                    x: 0; y: 20; width: 4; height: 62; radius: 2
+                    color: root.colCyan
+                }
+                Rectangle {
+                    x: 15; y: 13
+                    width: 34; height: 34; radius: 10
+                    color: "#0B3B54"
+                    Text {
+                        anchors.centerIn: parent
+                        text: "AI"
+                        color: root.colCyan
+                        font.family: root.familyBold
+                        font.pixelSize: 13
+                    }
+                }
+                Rectangle {
+                    x: 102; y: 16
+                    width: 36; height: 16; radius: 8
+                    color: root.hermesNetReady ? root.colGreenBg : "#2A2513"
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.hermesNetReady ? "就绪" : "准备中"
+                        color: root.hermesNetReady ? root.colGreen : root.colAmber
+                        font.family: root.familyBold
+                        font.pixelSize: 7
+                    }
+                }
+                Text {
+                    x: 15; y: 54
+                    text: "Hermes"
+                    color: root.colText
+                    font.family: root.familyBold
+                    font.pixelSize: 16
+                }
+                Text {
+                    x: 15; y: 79
+                    text: "语音助手 · 按住说话"
+                    color: "#8FA9BC"
+                    font.family: root.familySans
+                    font.pixelSize: 8
+                }
+                MouseArea {
+                    id: hermesTouch
+                    anchors.fill: parent
+                    onClicked: root.openPage("hermes")
+                }
+            }
+
+            Rectangle {
+                x: 10; y: 144
+                width: 150; height: 102
+                radius: 14
+                color: settingsTouch.pressed ? "#1B2434" : root.colCard
+                border.width: 1
+                border.color: "#263247"
+
+                Rectangle {
+                    x: 15; y: 13
+                    width: 34; height: 34; radius: 10
+                    color: "#17263A"
+                    Text {
+                        anchors.centerIn: parent
+                        text: "设"
+                        color: "#7FD0FF"
+                        font.family: root.familyBold
+                        font.pixelSize: 14
+                    }
+                }
+                Text {
+                    x: 130; y: 34
+                    text: "›"
+                    color: root.colMuted
+                    font.family: root.familyBold
+                    font.pixelSize: 18
+                }
+                Text {
+                    x: 15; y: 54
+                    text: "设置"
+                    color: root.colText
+                    font.family: root.familyBold
+                    font.pixelSize: 16
+                }
+                Text {
+                    x: 15; y: 79
+                    width: 112
+                    elide: Text.ElideRight
+                    text: "工厂测试 · 开发者模式 · WiFi"
+                    color: root.colMuted
+                    font.family: root.familySans
+                    font.pixelSize: 8
+                }
+                MouseArea {
+                    id: settingsTouch
+                    anchors.fill: parent
+                    onClicked: root.openPage("settings")
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Settings page
+        // ------------------------------------------------------------------
+        Item {
+            id: settingsPage
+            visible: root.page === "settings"
+            x: 0; y: 40
+            width: 170; height: 280
+
+            Rectangle {
+                x: 10; y: 8
+                width: 150; height: 56; radius: 10
+                color: factoryTouch.pressed ? root.colCardHi : root.colCard
+                border.width: 1; border.color: root.colBorder
+                Rectangle {
+                    x: 10; y: 13; width: 30; height: 30; radius: 8
+                    color: root.colCyanBg
+                    Text {
+                        anchors.centerIn: parent; text: "测"
+                        color: root.colCyan; font.family: root.familyBold; font.pixelSize: 12
+                    }
+                }
+                Text {
+                    x: 48; y: 9; text: "工厂测试"
+                    color: root.colText; font.family: root.familyBold; font.pixelSize: 11
+                }
+                Text {
+                    x: 48; y: 29; text: "已完成 " + root.passCount + " / 9"
+                    color: root.allPass ? root.colGreen : root.colMuted
+                    font.family: root.familyBold; font.pixelSize: 7
+                }
+                Text {
+                    x: 132; y: 14; text: "›"
+                    color: root.colMuted; font.family: root.familyBold; font.pixelSize: 16
+                }
+                MouseArea {
+                    id: factoryTouch
+                    anchors.fill: parent
+                    onClicked: root.openPage("factory")
+                }
+            }
+
+            Rectangle {
+                x: 10; y: 72
+                width: 150; height: 56; radius: 10
+                color: devTouch.pressed ? root.colCardHi : root.colCard
+                border.width: 1; border.color: root.colBorder
+                Rectangle {
+                    x: 10; y: 13; width: 30; height: 30; radius: 8
+                    color: "#2A2513"
+                    Text {
+                        anchors.centerIn: parent; text: "开"
+                        color: root.colAmber; font.family: root.familyBold; font.pixelSize: 12
+                    }
+                }
+                Text {
+                    x: 48; y: 9; text: "开发者模式"
+                    color: root.colText; font.family: root.familyBold; font.pixelSize: 11
+                }
+                Text {
+                    x: 48; y: 29; text: "ADB 开关与 USB 调试"
+                    color: root.colMuted; font.family: root.familySans; font.pixelSize: 7
+                }
+                Rectangle {
+                    x: 101; y: 8; width: 32; height: 14; radius: 7
+                    color: root.adbOn ? root.colGreenBg : root.colRedBg
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.adbOn ? "ADB 开" : "ADB 关"
+                        color: root.adbOn ? root.colGreen : root.colRed
+                        font.family: root.familyBold; font.pixelSize: 6
+                    }
+                }
+                Text {
+                    x: 137; y: 14; text: "›"
+                    color: root.colMuted; font.family: root.familyBold; font.pixelSize: 16
+                }
+                MouseArea {
+                    id: devTouch
+                    anchors.fill: parent
+                    onClicked: root.openPage("dev")
+                }
+            }
+
+            Rectangle {
+                x: 10; y: 136
+                width: 150; height: 56; radius: 10
+                color: wifiMenuTouch.pressed ? root.colCardHi : root.colCard
+                border.width: 1; border.color: root.colBorder
+                Rectangle {
+                    x: 10; y: 13; width: 30; height: 30; radius: 8
+                    color: root.colGreenBg
+                    Text {
+                        anchors.centerIn: parent; text: "W"
+                        color: root.colGreen; font.family: root.familyBold; font.pixelSize: 12
+                    }
+                }
+                Text {
+                    x: 48; y: 9; text: "WiFi"
+                    color: root.colText; font.family: root.familyBold; font.pixelSize: 11
+                }
+                Text {
+                    x: 48; y: 29; width: 84; elide: Text.ElideRight
+                    text: root.wifiConnected
+                        ? (root.wifiCurrentSsid.length > 0 ? ("已连接 " + root.wifiCurrentSsid) : "已连接")
+                        : "扫描 · 连接 · 管理"
+                    color: root.wifiConnected ? root.colGreen : root.colMuted
+                    font.family: root.familySans; font.pixelSize: 7
+                }
+                Rectangle {
+                    x: 126; y: 11; width: 7; height: 7; radius: 3.5
+                    color: root.wifiConnected ? root.colGreen : "#465064"
+                }
+                Text {
+                    x: 137; y: 14; text: "›"
+                    color: root.colMuted; font.family: root.familyBold; font.pixelSize: 16
+                }
+                MouseArea {
+                    id: wifiMenuTouch
+                    anchors.fill: parent
+                    onClicked: root.openPage("wifi")
+                }
+            }
+
+            Rectangle {
+                x: 10; y: 200
+                width: 150; height: 56; radius: 10
+                color: aboutTouch.pressed ? root.colCardHi : root.colCard
+                border.width: 1; border.color: root.colBorder
+                Rectangle {
+                    x: 10; y: 13; width: 30; height: 30; radius: 8
+                    color: "#17301F"
+                    Text {
+                        anchors.centerIn: parent; text: "R"
+                        color: "#97CE4C"; font.family: root.familyBold; font.pixelSize: 13
+                    }
+                }
+                Text {
+                    x: 48; y: 9; text: "关于"
+                    color: root.colText; font.family: root.familyBold; font.pixelSize: 11
+                }
+                Text {
+                    x: 48; y: 29; text: "致敬 Rick Sanchez"
+                    color: root.colMuted; font.family: root.familySans; font.pixelSize: 7
+                }
+                Text {
+                    x: 137; y: 14; text: "›"
+                    color: root.colMuted; font.family: root.familyBold; font.pixelSize: 16
+                }
+                MouseArea {
+                    id: aboutTouch
+                    anchors.fill: parent
+                    onClicked: root.openPage("about")
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Factory test page (9 hardware test cards)
+        // ------------------------------------------------------------------
+        Item {
+            id: factoryPage
+            visible: root.page === "factory"
             x: 0; y: 40
             width: 170; height: 280
 
@@ -1243,43 +1790,40 @@ Rectangle {
                 ListElement { key: "mic"; title: "麦克风"; sub: "录音电平" }
                 ListElement { key: "speaker"; title: "扬声器"; sub: "提示音" }
                 ListElement { key: "bt"; title: "蓝牙"; sub: "适配器" }
-                ListElement { key: "wifi"; title: "WiFi"; sub: "扫描 AP" }
-                ListElement { key: "battery"; title: "电池电量"; sub: "百分比" }
-                ListElement { key: "charge"; title: "充电状态"; sub: "USB/AC" }
-                ListElement { key: "hermes"; title: "Hermes"; sub: "语音对话" }
+                ListElement { key: "wifi"; title: "WiFi"; sub: "WiFi 管理" }
             }
 
             GridView {
                 x: 4; y: 2
                 width: 162; height: 224
-                cellWidth: 54; cellHeight: 56
+                cellWidth: 54; cellHeight: 74
                 interactive: false
                 clip: true
                 model: testModel
 
                 delegate: Item {
-                    width: 54; height: 56
+                    width: 54; height: 74
                     property string st: root.stateOf(model.key)
                     Rectangle {
                         x: 2; y: 2
-                        width: 50; height: 52
-                        radius: 7
+                        width: 50; height: 68
+                        radius: 8
                         color: cardTouch.pressed ? root.colCardHi : root.itemColorFor(parent.st)
                         border.width: 1
                         border.color: parent.st === "idle" ? root.colBorder : root.colorFor(parent.st)
 
                         Text {
-                            x: 4; y: 4
-                            width: 44
+                            x: 5; y: 7
+                            width: 42
                             elide: Text.ElideRight
                             text: model.title
                             color: root.colText
                             font.family: root.familyBold
-                            font.pixelSize: 9
+                            font.pixelSize: 10
                         }
                         Text {
-                            x: 4; y: 19
-                            width: 44
+                            x: 5; y: 25
+                            width: 42
                             elide: Text.ElideRight
                             text: model.sub
                             color: root.colMuted
@@ -1287,7 +1831,7 @@ Rectangle {
                             font.pixelSize: 6
                         }
                         Row {
-                            x: 4; y: 35
+                            x: 5; y: 49
                             spacing: 3
                             Rectangle {
                                 width: 5; height: 5; radius: 2.5
@@ -1320,7 +1864,7 @@ Rectangle {
 
                 Text {
                     x: 8; y: 4
-                    text: "已完成 " + root.passCount + " / 11"
+                    text: "已完成 " + root.passCount + " / 9"
                     color: root.colText
                     font.family: root.familyBold
                     font.pixelSize: 9
@@ -1338,7 +1882,7 @@ Rectangle {
                     radius: 3
                     color: "#1E2633"
                     Rectangle {
-                        width: 96 * root.passCount / 11
+                        width: 96 * root.passCount / 9
                         height: 6
                         radius: 3
                         color: root.allPass ? root.colGreen : root.colCyan
@@ -1367,6 +1911,156 @@ Rectangle {
                         root.powerConfirm = true;
                         root.powerMsg = "";
                     }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Developer mode page (ADB switch)
+        // ------------------------------------------------------------------
+        Item {
+            id: devPage
+            visible: root.page === "dev"
+            x: 0; y: 40
+            width: 170; height: 280
+
+            Rectangle {
+                x: 10; y: 12
+                width: 150; height: 88
+                radius: 10
+                color: adbTouch.pressed ? root.colCardHi : (root.adbOn ? root.colGreenBg : root.colCard)
+                border.width: 1
+                border.color: root.adbOn ? root.colGreen : root.colBorder
+
+                Text {
+                    x: 12; y: 12
+                    text: "ADB 调试"
+                    color: root.colText
+                    font.family: root.familyBold
+                    font.pixelSize: 12
+                }
+                Text {
+                    x: 12; y: 34
+                    text: root.adbBusy ? "正在切换..." : (root.adbOn ? "已开启" : "已关闭")
+                    color: root.adbBusy ? root.colAmber : (root.adbOn ? root.colGreen : root.colMuted)
+                    font.family: root.familyBold
+                    font.pixelSize: 9
+                }
+                Text {
+                    x: 12; y: 56
+                    text: "点击卡片切换 USB 调试"
+                    color: root.colMuted
+                    font.family: root.familySans
+                    font.pixelSize: 7
+                }
+                Rectangle {
+                    x: 100; y: 16
+                    width: 38; height: 22; radius: 11
+                    color: root.adbOn ? root.colGreen : "#2A3344"
+                    border.width: 1
+                    border.color: root.adbOn ? root.colGreen : "#3A465A"
+                    Rectangle {
+                        x: root.adbOn ? 18 : 3
+                        y: 3
+                        width: 16; height: 16; radius: 8
+                        color: root.adbOn ? "#06140E" : "#9AA7BA"
+                    }
+                }
+                MouseArea {
+                    id: adbTouch
+                    anchors.fill: parent
+                    onClicked: root.toggleAdb()
+                }
+            }
+
+            Rectangle {
+                x: 10; y: 112
+                width: 150; height: 82
+                radius: 10
+                color: "#0D1118"
+                border.width: 1
+                border.color: root.colBorder
+                Text {
+                    x: 12; y: 10
+                    text: "说明"
+                    color: root.colMuted
+                    font.family: root.familyBold
+                    font.pixelSize: 8
+                }
+                Text {
+                    x: 12; y: 27
+                    width: 126
+                    wrapMode: Text.WordWrap
+                    lineHeight: 1.25
+                    text: "关闭 ADB 后，电脑将无法通过 USB 连接本机。\n\n重新打开 ADB，或重启设备后即可恢复。"
+                    color: root.colMuted
+                    font.family: root.familySans
+                    font.pixelSize: 8
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // About / tribute page (local video + Rick C-137 tribute)
+        // ------------------------------------------------------------------
+        Item {
+            id: aboutPage
+            visible: root.page === "about"
+            x: 0; y: 40
+            width: 170; height: 280
+
+            Text {
+                x: 0; y: 100
+                width: 170
+                horizontalAlignment: Text.AlignHCenter
+                text: "Rick C-137"
+                color: "#97CE4C"
+                font.family: root.familyBold
+                font.pixelSize: 15
+            }
+            Text {
+                x: 0; y: 123
+                width: 170
+                horizontalAlignment: Text.AlignHCenter
+                text: "Rick Sanchez · 维度 C-137"
+                color: "#A9C7A0"
+                font.family: root.familySans
+                font.pixelSize: 8
+            }
+
+            Rectangle {
+                x: 10; y: 146
+                width: 150; height: 98
+                radius: 10
+                color: root.colCard
+                border.width: 1; border.color: root.colBorder
+                Text {
+                    x: 0; y: 12
+                    width: 150
+                    horizontalAlignment: Text.AlignHCenter
+                    text: "“Wubba Lubba Dub Dub!”"
+                    color: root.colText
+                    font.family: root.familyBold
+                    font.pixelSize: 9
+                }
+                Text {
+                    x: 0; y: 35
+                    width: 150
+                    horizontalAlignment: Text.AlignHCenter
+                    lineHeight: 1.25
+                    text: "致敬《Rick and Morty》\nRick Sanchez · 维度 C-137\n来自 C-137 的天才科学家"
+                    color: root.colMuted
+                    font.family: root.familySans
+                    font.pixelSize: 7
+                }
+                Text {
+                    x: 0; y: 75
+                    width: 150
+                    horizontalAlignment: Text.AlignHCenter
+                    text: "Get Schwifty!"
+                    color: "#97CE4C"
+                    font.family: root.familyBold
+                    font.pixelSize: 8
                 }
             }
         }
@@ -2052,249 +2746,401 @@ Rectangle {
         }
 
         // ------------------------------------------------------------------
-        // WiFi page
+        // WiFi management page (scan, saved/other networks, password connect)
         // ------------------------------------------------------------------
         Item {
             visible: root.page === "wifi"
             x: 0; y: 40
             width: 170; height: 280
 
-            Text {
-                x: 0; y: 12
-                width: 170
-                horizontalAlignment: Text.AlignHCenter
-                text: root.wifiState === "pass" ? "WiFi 正常 ✓" : (root.wifiState === "fail" ? "WiFi 异常" : "正在扫描 WiFi...")
-                color: root.wifiState === "pass" ? root.colGreen : (root.wifiState === "fail" ? root.colRed : root.colAmber)
-                font.family: root.familyBold
-                font.pixelSize: 12
-            }
-            Text {
-                x: 8; y: 36
-                width: 154
-                horizontalAlignment: Text.AlignHCenter
-                text: "wlan0  " + (root.wifiMac.length > 0 ? root.wifiMac : "--")
-                color: root.colCyan
-                font.family: root.familySans
-                font.pixelSize: 8
-            }
-            Text {
-                x: 8; y: 54
-                width: 154
-                horizontalAlignment: Text.AlignHCenter
-                text: root.wifiMsg
-                color: root.colMuted
-                font.family: root.familySans
-                font.pixelSize: 8
-            }
+            Rectangle {
+                x: 6; y: 4
+                width: 158; height: 44
+                radius: 8
+                color: "#0F1722"
+                border.width: 1
+                border.color: root.wifiConnected ? "#1E5A46" : "#1D2C3E"
 
-            Column {
-                x: 12; y: 80
-                width: 146
-                spacing: 7
-                Repeater {
-                    model: root.wifiNets.slice(0, 4)
-                    Item {
-                        width: 146; height: 18
-                        Text {
-                            x: 0; anchors.verticalCenter: parent.verticalCenter
-                            width: 112
-                            elide: Text.ElideRight
-                            text: modelData.ssid ? modelData.ssid : "(隐藏网络)"
-                            color: root.colText
-                            font.family: root.familySans
-                            font.pixelSize: 9
-                        }
-                        Text {
-                            x: 114; anchors.verticalCenter: parent.verticalCenter
-                            width: 32
-                            horizontalAlignment: Text.AlignRight
-                            text: (modelData.signal !== undefined ? modelData.signal : "--") + " dBm"
-                            color: root.colMuted
-                            font.family: root.familySans
-                            font.pixelSize: 7
-                        }
+                Rectangle {
+                    x: 8; y: 11
+                    width: 7; height: 7; radius: 3.5
+                    color: root.wifiConnected ? root.colGreen : root.colMuted
+                }
+                Text {
+                    x: 20; y: 6
+                    width: 90; height: 15
+                    elide: Text.ElideRight
+                    text: root.wifiConnected
+                          ? ("已连接 " + (root.wifiCurrentSsid.length > 0 ? root.wifiCurrentSsid : "WiFi"))
+                          : "WiFi 未连接"
+                    color: root.wifiConnected ? root.colGreen : root.colText
+                    font.family: root.familyBold
+                    font.pixelSize: 9
+                }
+                Text {
+                    x: 8; y: 24
+                    width: 100; height: 13
+                    elide: Text.ElideRight
+                    text: root.wifiConnected && root.wifiIp.length > 0
+                          ? ("IP " + root.wifiIp)
+                          : (root.wifiConnectState === "connecting"
+                             ? ("正在连接 " + root.wifiConnectSsid + "...")
+                             : (root.wifiScanning ? "正在扫描附近网络..." : root.wifiMsg))
+                    color: root.wifiConnected ? root.colMuted : root.colAmber
+                    font.family: root.familySans
+                    font.pixelSize: 7
+                }
+                Rectangle {
+                    x: 114; y: 8
+                    width: 38; height: 28
+                    radius: 6
+                    color: wifiRefreshTouch.pressed ? "#0D2A38" : root.colCyanBg
+                    border.width: 1
+                    border.color: root.colCyan
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.wifiScanning ? "扫描中" : "刷新"
+                        color: root.colCyan
+                        font.family: root.familyBold
+                        font.pixelSize: 8
+                    }
+                    MouseArea {
+                        id: wifiRefreshTouch
+                        anchors.fill: parent
+                        onClicked: root.wifiRefresh()
                     }
                 }
             }
 
+            Text {
+                x: 8; y: 53
+                width: 154; height: 14
+                elide: Text.ElideRight
+                text: {
+                    if (root.wifiConnectState === "connecting")
+                        return "正在连接 " + root.wifiConnectSsid + "...";
+                    if (root.wifiConnectState === "fail" && root.wifiConnectMsg.length > 0)
+                        return root.wifiConnectMsg;
+                    if (root.wifiConnectState === "ok" && root.wifiConnectMsg.length > 0)
+                        return root.wifiConnectMsg;
+                    if (root.wifiScanning) return "正在扫描...";
+                    if (root.wifiConnectState !== "connecting" && root.wifiMsg.length > 0)
+                        return root.wifiMsg;
+                    return "";
+                }
+                color: {
+                    if (root.wifiConnectState === "fail") return root.colRed;
+                    if (root.wifiConnectState === "ok") return root.colGreen;
+                    if (root.wifiConnectState === "connecting") return root.colAmber;
+                    return root.colMuted;
+                }
+                font.family: root.familySans
+                font.pixelSize: 8
+            }
+
+            Flickable {
+                x: 0; y: 70
+                width: 170; height: 208
+                contentWidth: width
+                contentHeight: wifiListCol.height + 10
+                clip: true
+                flickableDirection: Flickable.VerticalFlick
+                boundsBehavior: Flickable.StopAtBounds
+
+                Column {
+                    id: wifiListCol
+                    x: 6; y: 0
+                    width: 158
+                    spacing: 4
+
+                    Text {
+                        visible: root.wifiSavedNets.length > 0
+                        width: parent.width; height: 14
+                        text: "我的网络"
+                        color: root.colMuted
+                        font.family: root.familyBold
+                        font.pixelSize: 8
+                    }
+                    Repeater {
+                        model: root.wifiSavedNets
+                        delegate: Rectangle {
+                            width: 158; height: 40
+                            radius: 6
+                            color: modelData.connected ? "#10231D" : "#11161F"
+                            border.width: 1
+                            border.color: modelData.connected ? "#1E5A46" : "#1F2A3B"
+                            Row {
+                                x: 5; y: 13
+                                spacing: 2
+                                Rectangle { width: 3; height: 5; radius: 1; color: root.wifiBars(modelData.signal) >= 1 ? root.colCyan : "#2A3546"; anchors.bottom: parent.bottom }
+                                Rectangle { width: 3; height: 8; radius: 1; color: root.wifiBars(modelData.signal) >= 2 ? root.colCyan : "#2A3546"; anchors.bottom: parent.bottom }
+                                Rectangle { width: 3; height: 11; radius: 1; color: root.wifiBars(modelData.signal) >= 3 ? root.colCyan : "#2A3546"; anchors.bottom: parent.bottom }
+                                Rectangle { width: 3; height: 14; radius: 1; color: root.wifiBars(modelData.signal) >= 4 ? root.colCyan : "#2A3546"; anchors.bottom: parent.bottom }
+                            }
+                            Text {
+                                x: 23; y: 12
+                                width: 64; height: 16
+                                elide: Text.ElideRight
+                                text: modelData.ssid ? modelData.ssid : "(隐藏网络)"
+                                color: modelData.connected ? root.colGreen : root.colText
+                                font.family: root.familySans
+                                font.pixelSize: 9
+                            }
+                            Rectangle {
+                                x: 89; y: 7
+                                width: 31; height: 26
+                                radius: 5
+                                color: wifiSavedConnBtn.pressed ? "#0D2A38" : (modelData.connected ? "#173A30" : root.colCyanBg)
+                                border.width: 1
+                                border.color: modelData.connected ? root.colGreen : root.colCyan
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: modelData.connected ? "断开" : "连接"
+                                    color: modelData.connected ? root.colGreen : root.colCyan
+                                    font.family: root.familySans
+                                    font.pixelSize: 7
+                                }
+                                MouseArea {
+                                    id: wifiSavedConnBtn
+                                    anchors.fill: parent
+                                    onClicked: {
+                                        if (modelData.connected) root.wifiDisconnectNet();
+                                        else root.wifiConnectNet(modelData);
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                x: 123; y: 7
+                                width: 30; height: 26
+                                radius: 5
+                                color: wifiSavedForgetBtn.pressed ? "#382026" : "#1E1820"
+                                border.width: 1
+                                border.color: "#4A2A33"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "忘记"
+                                    color: "#D98A96"
+                                    font.family: root.familySans
+                                    font.pixelSize: 7
+                                }
+                                MouseArea {
+                                    id: wifiSavedForgetBtn
+                                    anchors.fill: parent
+                                    onClicked: root.wifiForgetNet(modelData)
+                                }
+                            }
+                            MouseArea {
+                                x: 0; y: 0
+                                width: 88; height: 40
+                                onClicked: root.wifiSelectNet(modelData)
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: root.wifiOtherNets.length > 0
+                        width: parent.width; height: 14
+                        text: "其他网络"
+                        color: root.colMuted
+                        font.family: root.familyBold
+                        font.pixelSize: 8
+                    }
+                    Repeater {
+                        model: root.wifiOtherNets
+                        delegate: Rectangle {
+                            width: 158; height: 36
+                            radius: 6
+                            color: "#11161F"
+                            border.width: 1
+                            border.color: (root.wifiConnectState === "connecting" && root.wifiConnectSsid === modelData.ssid) ? root.colAmber : "#1F2A3B"
+                            Row {
+                                x: 6; y: 9
+                                spacing: 2
+                                Rectangle { width: 3; height: 5; radius: 1; color: root.wifiBars(modelData.signal) >= 1 ? root.colCyan : "#2A3546"; anchors.bottom: parent.bottom }
+                                Rectangle { width: 3; height: 8; radius: 1; color: root.wifiBars(modelData.signal) >= 2 ? root.colCyan : "#2A3546"; anchors.bottom: parent.bottom }
+                                Rectangle { width: 3; height: 11; radius: 1; color: root.wifiBars(modelData.signal) >= 3 ? root.colCyan : "#2A3546"; anchors.bottom: parent.bottom }
+                                Rectangle { width: 3; height: 14; radius: 1; color: root.wifiBars(modelData.signal) >= 4 ? root.colCyan : "#2A3546"; anchors.bottom: parent.bottom }
+                            }
+                            Text {
+                                x: 26; y: 10
+                                width: 94; height: 16
+                                elide: Text.ElideRight
+                                text: modelData.ssid ? modelData.ssid : "(隐藏网络)"
+                                color: root.colText
+                                font.family: root.familySans
+                                font.pixelSize: 9
+                            }
+                            Text {
+                                x: 122; y: 11
+                                width: 30; height: 14
+                                horizontalAlignment: Text.AlignRight
+                                text: modelData.secure ? "加密" : "开放"
+                                color: modelData.secure ? root.colAmber : root.colGreen
+                                font.family: root.familySans
+                                font.pixelSize: 7
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: root.wifiSelectNet(modelData)
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: !root.wifiScanning && root.wifiSavedNets.length === 0 && root.wifiOtherNets.length === 0
+                        width: parent.width; height: 40
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                        text: root.wifiState === "fail" ? "扫描失败，点击右上角刷新" : "未发现 WiFi 网络"
+                        color: root.colMuted
+                        font.family: root.familySans
+                        font.pixelSize: 8
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // WiFi password input overlay (with built-in soft keyboard)
+        // ------------------------------------------------------------------
+        Rectangle {
+            id: wifiPassOverlay
+            visible: root.wifiPassOpen
+            x: 0; y: 0
+            width: 170; height: 320
+            z: 200
+            color: root.colBg
+
             Rectangle {
-                x: 35; y: 196
-                width: 100; height: 32
-                radius: 8
-                color: wifiRetryTouch.pressed ? "#0D2A38" : root.colCyanBg
-                border.width: 1; border.color: root.colCyan
+                x: 0; y: 0
+                width: 170; height: 34
+                color: "#000000"
+                Rectangle { x: 0; y: 33; width: 170; height: 1; color: "#1A2333" }
+                Rectangle {
+                    x: 6; y: 6
+                    width: 40; height: 22
+                    radius: 5
+                    color: wifiPassCancel.pressed ? "#182334" : "#11161F"
+                    Text {
+                        anchors.centerIn: parent
+                        text: "取消"
+                        color: root.colMuted
+                        font.family: root.familySans
+                        font.pixelSize: 9
+                    }
+                    MouseArea {
+                        id: wifiPassCancel
+                        anchors.fill: parent
+                        onClicked: {
+                            if (root.wifiConnectState !== "connecting")
+                                root.wifiPassOpen = false;
+                        }
+                    }
+                }
                 Text {
-                    anchors.centerIn: parent
-                    text: root.wifiScanning ? "扫描中..." : "重新扫描"
+                    x: 50; y: 9
+                    width: 114; height: 16
+                    elide: Text.ElideRight
+                    horizontalAlignment: Text.AlignRight
+                    text: root.wifiPassSsid
                     color: root.colCyan
                     font.family: root.familyBold
                     font.pixelSize: 9
                 }
-                MouseArea {
-                    id: wifiRetryTouch
-                    anchors.fill: parent
-                    onClicked: {
-                        if (!root.wifiScanning) {
-                            root.wifiState = "pending";
-                            root.wifiMsg = "正在扫描 WiFi...";
-                            root.wifiNets = [];
-                            root.wsSend({"type": "wifi_start"});
+            }
+
+            Rectangle {
+                x: 8; y: 40
+                width: 154; height: 30
+                radius: 6
+                color: "#11161F"
+                border.width: 1
+                border.color: root.wifiPassError.length > 0 ? root.colRed : "#2B5F7A"
+                Text {
+                    x: 8; y: 7
+                    width: 138; height: 16
+                    elide: Text.ElideRight
+                    text: root.wifiPassText.length > 0 ? root.wifiPassText : "输入 WiFi 密码"
+                    color: root.wifiPassText.length > 0 ? root.colText : root.colMuted
+                    font.family: root.familySans
+                    font.pixelSize: 11
+                }
+            }
+
+            Text {
+                x: 8; y: 74
+                width: 154; height: 12
+                elide: Text.ElideRight
+                horizontalAlignment: Text.AlignHCenter
+                text: root.wifiConnectState === "connecting"
+                      ? "正在连接..."
+                      : (root.wifiPassError.length > 0
+                         ? root.wifiPassError
+                         : ("密码 " + root.wifiPassText.length + "/64 位"))
+                color: root.wifiConnectState === "connecting"
+                       ? root.colAmber
+                       : (root.wifiPassError.length > 0 ? root.colRed : root.colMuted)
+                font.family: root.familySans
+                font.pixelSize: 8
+            }
+
+            Grid {
+                x: 4; y: 90
+                columns: 6
+                spacing: 1
+                Repeater {
+                    model: root.wifiKeyLabels()
+                    delegate: Rectangle {
+                        width: 26; height: 35
+                        radius: 5
+                        color: wifiKeyTouch.pressed ? "#0D2A38" : "#141D2B"
+                        border.width: 1
+                        border.color: "#24344C"
+                        Text {
+                            anchors.centerIn: parent
+                            text: modelData
+                            color: root.colText
+                            font.family: root.familyBold
+                            font.pixelSize: 11
+                        }
+                        MouseArea {
+                            id: wifiKeyTouch
+                            anchors.fill: parent
+                            onClicked: root.wifiPassAppend(modelData)
                         }
                     }
                 }
             }
-        }
 
-        // ------------------------------------------------------------------
-        // Battery level page
-        // ------------------------------------------------------------------
-        Item {
-            visible: root.page === "battery"
-            x: 0; y: 40
-            width: 170; height: 280
-
-            Text {
-                x: 0; y: 12
-                width: 170
-                horizontalAlignment: Text.AlignHCenter
-                text: root.batState === "pass" ? "电池电量正常 ✓" : (root.batState === "fail" ? "电池读取失败" : "读取中...")
-                color: root.batState === "pass" ? root.colGreen : (root.batState === "fail" ? root.colRed : root.colAmber)
-                font.family: root.familyBold
-                font.pixelSize: 12
-            }
-
-            Rectangle {
-                x: 33; y: 56
-                width: 98; height: 46
-                radius: 8
-                color: "#0D1118"
-                border.width: 2
-                border.color: root.batState === "pass" ? root.colGreen : root.colBorder
-                Rectangle {
-                    x: 4; y: 4
-                    width: Math.max(2, 90 * Math.max(0, Math.min(100, root.batCapacity)) / 100)
-                    height: 34
-                    radius: 5
-                    color: root.batState === "pass" ? root.colGreen : root.colCyan
-                }
-                Text {
-                    anchors.centerIn: parent
-                    text: root.batCapacity >= 0 ? (root.batCapacity + "%") : "--%"
-                    color: "#06140E"
-                    font.family: root.familyBold
-                    font.pixelSize: 15
-                }
-                Rectangle {
-                    x: 101; y: 14
-                    width: 6; height: 18
-                    radius: 2
-                    color: root.batState === "pass" ? root.colGreen : root.colBorder
-                }
-            }
-
-            Text {
-                x: 0; y: 122
-                width: 170
-                horizontalAlignment: Text.AlignHCenter
-                text: "状态: " + (root.batStatus.length > 0 ? root.batStatus : "--")
-                color: root.colText
-                font.family: root.familySans
-                font.pixelSize: 9
-            }
-            Text {
-                x: 0; y: 142
-                width: 170
-                horizontalAlignment: Text.AlignHCenter
-                text: "电压: " + (root.batVoltage > 0 ? (root.batVoltage / 1000000.0).toFixed(2) + " V" : "--")
-                color: root.colMuted
-                font.family: root.familySans
-                font.pixelSize: 9
-            }
-            Text {
-                x: 0; y: 162
-                width: 170
-                horizontalAlignment: Text.AlignHCenter
-                text: "电流: " + (root.batCurrent > -900000 ? (root.batCurrent / 1000.0).toFixed(0) + " mA" : "--")
-                color: root.colMuted
-                font.family: root.familySans
-                font.pixelSize: 9
-            }
-        }
-
-        // ------------------------------------------------------------------
-        // Charging status page
-        // ------------------------------------------------------------------
-        Item {
-            visible: root.page === "charge"
-            x: 0; y: 40
-            width: 170; height: 280
-
-            Text {
-                x: 0; y: 12
-                width: 170
-                horizontalAlignment: Text.AlignHCenter
-                text: root.chgState === "pass" ? "充电检测正常 ✓" : "请连接 USB 充电器"
-                color: root.chgState === "pass" ? root.colGreen : root.colAmber
-                font.family: root.familyBold
-                font.pixelSize: 12
-            }
-
-            Rectangle {
-                x: 14; y: 44
-                width: 142; height: 32
-                radius: 8
-                color: root.usbOnline ? root.colGreenBg : root.colCard
-                border.width: 1; border.color: root.usbOnline ? root.colGreen : root.colBorder
-                Text { x: 10; anchors.verticalCenter: parent.verticalCenter; text: "USB"; color: root.colText; font.family: root.familyBold; font.pixelSize: 10 }
-                Text { anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter; text: root.usbOnline ? "已连接" : "未连接"; color: root.usbOnline ? root.colGreen : root.colMuted; font.family: root.familyBold; font.pixelSize: 9 }
-            }
-            Rectangle {
-                x: 14; y: 82
-                width: 142; height: 32
-                radius: 8
-                color: root.acOnline ? root.colGreenBg : root.colCard
-                border.width: 1; border.color: root.acOnline ? root.colGreen : root.colBorder
-                Text { x: 10; anchors.verticalCenter: parent.verticalCenter; text: "AC"; color: root.colText; font.family: root.familyBold; font.pixelSize: 10 }
-                Text { anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter; text: root.acOnline ? "已连接" : "未连接"; color: root.acOnline ? root.colGreen : root.colMuted; font.family: root.familyBold; font.pixelSize: 9 }
-            }
-            Rectangle {
-                x: 14; y: 120
-                width: 142; height: 48
-                radius: 8
-                color: root.colCard
-                border.width: 1; border.color: root.colBorder
-                Text { x: 10; y: 7; text: "电池状态"; color: root.colMuted; font.family: root.familySans; font.pixelSize: 8 }
-                Text {
-                    x: 10; y: 23
-                    text: {
-                        if (root.batStatus === "Charging") return "充电中";
-                        if (root.batStatus === "Full") return "已充满";
-                        if (root.batStatus === "Discharging") return "放电中 / 未充电";
-                        if (root.batStatus === "Not charging") return "未充电";
-                        return root.batStatus.length > 0 ? root.batStatus : "--";
+            Row {
+                x: 6; y: 274
+                spacing: 2
+                Repeater {
+                    model: ["case", "sym", "del", "space", "ok"]
+                    delegate: Rectangle {
+                        width: 30; height: 36
+                        radius: 5
+                        color: (modelData === "ok")
+                               ? (root.wifiConnectState === "connecting" ? "#13202B" : root.colCyanBg)
+                               : (wifiBottomTouch.pressed ? "#0D2A38" : "#182232")
+                        border.width: 1
+                        border.color: (modelData === "ok") ? root.colCyan : "#2A3B52"
+                        Text {
+                            anchors.centerIn: parent
+                            text: root.wifiBottomLabel(modelData)
+                            color: (modelData === "ok")
+                                   ? (root.wifiConnectState === "connecting" ? root.colMuted : root.colCyan)
+                                   : root.colText
+                            font.family: root.familyBold
+                            font.pixelSize: 8
+                        }
+                        MouseArea {
+                            id: wifiBottomTouch
+                            anchors.fill: parent
+                            onClicked: root.wifiBottomAction(modelData)
+                        }
                     }
-                    color: (root.usbOnline || root.acOnline || root.batStatus === "Charging") ? root.colGreen : root.colText
-                    font.family: root.familyBold
-                    font.pixelSize: 11
                 }
-                Text {
-                    anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
-                    text: root.batCapacity >= 0 ? (root.batCapacity + "%") : "--%"
-                    color: root.colText
-                    font.family: root.familyBold
-                    font.pixelSize: 14
-                }
-            }
-
-            Text {
-                x: 10; y: 182
-                width: 150
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-                text: root.chgState === "pass" ? "请尝试拔插 USB 观察状态变化" : "插入 USB/充电器后自动判定通过"
-                color: root.colMuted
-                font.family: root.familySans
-                font.pixelSize: 8
             }
         }
 
@@ -2431,7 +3277,7 @@ Rectangle {
 
             Rectangle {
                 anchors.fill: parent
-                color: "#070A10"
+                color: "#000000"
             }
 
             Rectangle {
@@ -2720,36 +3566,83 @@ Rectangle {
                 }
             }
 
-            // Swipe right from the left edge to go back.
-            MouseArea {
-                id: hermesEdgeBack
-                x: 0; y: 0
-                width: 28; height: 170
-                z: 40
-                property real startLocalX: 0
-                property real startLocalY: 0
-                property bool tracking: false
-                onPressed: {
-                    if (root.hermesState === "recording") {
-                        tracking = false;
-                        return;
-                    }
-                    tracking = true;
-                    startLocalX = mouse.x;
-                    startLocalY = mouse.y;
-                }
-                onPositionChanged: {
-                    if (!tracking) return;
-                    if (mouse.x - startLocalX > 45 && Math.abs(mouse.y - startLocalY) < 120) {
-                        tracking = false;
-                        root.openPage("home");
-                    }
-                }
-                onReleased: tracking = false
-                onCanceled: tracking = false
-            }
             }
         }
+        // ------------------------------------------------------------------
+        // About video layer: portrait 170x90 window, tap to rotate to
+        // landscape fullscreen (320x170 pixel-to-pixel, same -90° convention
+        // as Hermes; source encoded natively at 320x170); tap again to return.
+        // ------------------------------------------------------------------
+        Item {
+            id: aboutVideoLayer
+            visible: root.page === "about" || root.aboutVideoFull
+            z: root.aboutVideoFull ? 110 : 50
+            width: root.aboutVideoFull ? 320 : 170
+            height: root.aboutVideoFull ? 170 : 90
+            x: root.aboutVideoFull ? -75 : 0
+            y: root.aboutVideoFull ? 75 : 40
+            rotation: root.aboutVideoFull ? -90 : 0
+
+            Rectangle {
+                anchors.fill: parent
+                color: "#000000"
+            }
+            Video {
+                id: aboutVideo
+                anchors.fill: parent
+                source: "file:///mnt/sdcard/tr205/about.mp4"
+                autoPlay: false
+                loops: MediaPlayer.Infinite
+                volume: 1.0
+                fillMode: root.aboutVideoFull
+                    ? VideoOutput.Stretch
+                    : VideoOutput.PreserveAspectFit
+                onPlaying: root.wsSend({"type": "speaker_route"})
+                onErrorChanged: {
+                    if (error !== MediaPlayer.NoError)
+                        console.log("TR205 about video error=" + error + " " + errorString);
+                }
+            }
+            MouseArea {
+                anchors.fill: parent
+                onClicked: root.aboutVideoFull = !root.aboutVideoFull
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Global back gesture: swipe right from the left edge (portrait coords)
+        // Works on every page including Hermes; disabled on home and while
+        // Hermes is actively recording.
+        // ------------------------------------------------------------------
+        MouseArea {
+            id: globalBackSwipe
+            x: 0; y: 0
+            width: 14; height: 320
+            z: 120
+            preventStealing: true
+            enabled: root.page !== "home" &&
+                     !(root.page === "hermes" && root.hermesState === "recording")
+            property real startX: 0
+            property real startY: 0
+            property bool tracking: false
+            onPressed: {
+                startX = mouse.x;
+                startY = mouse.y;
+                tracking = true;
+            }
+            onPositionChanged: {
+                if (!tracking) return;
+                var dx = mouse.x - startX;
+                var dy = mouse.y - startY;
+                if (dx > 45 && Math.abs(dy) < 70) {
+                    tracking = false;
+                    root.goBack();
+                }
+            }
+            onReleased: tracking = false
+            onCanceled: tracking = false
+        }
+
     // ========================================================================
     // Lock screen overlay (z above power/power-off overlay)
     // ========================================================================
@@ -2758,14 +3651,14 @@ Rectangle {
         visible: root.locked
         anchors.fill: parent
         z: 500
-        color: "#04060A"
+        color: "#000000"
 
         Rectangle {
             x: 0; y: 0
             width: 170; height: 120
             gradient: Gradient {
-                GradientStop { position: 0.0; color: "#0E1B2A" }
-                GradientStop { position: 1.0; color: "#04060A" }
+                GradientStop { position: 0.0; color: "#000000" }
+                GradientStop { position: 1.0; color: "#000000" }
             }
         }
 
