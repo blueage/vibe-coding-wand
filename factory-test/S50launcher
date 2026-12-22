@@ -1,0 +1,28 @@
+#!/bin/sh
+#
+# Start TR205 factory self-test UI (default) with ADB enabled.
+# Weston is only started in the fallback branch (no factorytest launch.sh).
+
+case "$1" in
+  start)
+      echo "try to launch factory self-test UI"
+      /oem/bin/sg_system.sh &
+      if [ -x /opt/factorytest/launch.sh ]; then
+          /opt/factorytest/launch.sh &
+      else
+          /oem/bin/sg_weston.sh &
+          /oem/bin/sg_launch.sh &
+          /oem/bin/sgxserver.sh &
+          /oem/bin/sgxserver_tts.sh &
+          /oem/bin/sgxserver_ocr_ex.sh &
+          /oem/bin/sgxserver_se.sh &
+      fi
+      ;;
+  stop)
+      ;;
+  *)
+      echo "Usage: $0 {start|stop}"
+      exit 1
+      ;;
+esac
+exit 0

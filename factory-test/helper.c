@@ -16,6 +16,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -32,6 +34,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <linux/videodev2.h>
@@ -129,6 +132,20 @@ static int run_cmd(char *const argv[]) {
     return -1;
 }
 
+#define VOLUME_FILE "/mnt/sdcard/tr205/volume"
+#define VOLUME_DEFAULT 50
+static pthread_mutex_t g_vol_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_volume = VOLUME_DEFAULT;
+
+static void volume_set_level(int v) {
+    if (v < 0) v = 0;
+    if (v > 99) v = 99;
+    char arg[32];
+    snprintf(arg, sizeof(arg), "%d,%d", v, v);
+    char *argv[] = { "amixer", "-c", "0", "cset", "numid=4", arg, NULL };
+    run_cmd(argv);
+}
+
 static void mixer_capture_mic(void) {
     char *argv[] = { "amixer", "-c", "0", "cset", "numid=2", "1", NULL };
     run_cmd(argv);
@@ -137,8 +154,10 @@ static void mixer_capture_mic(void) {
 static void mixer_playback_spk(void) {
     char *argv1[] = { "amixer", "-c", "0", "cset", "numid=1", "2", NULL };
     run_cmd(argv1);
-    char *argv2[] = { "amixer", "-c", "0", "cset", "numid=3", "90,90", NULL };
-    run_cmd(argv2);
+    pthread_mutex_lock(&g_vol_mu);
+    int v = g_volume;
+    pthread_mutex_unlock(&g_vol_mu);
+    volume_set_level(v);
 }
 
 static void broadcastf(const char *fmt, ...) {
@@ -148,6 +167,36 @@ static void broadcastf(const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     ws_send_text(buf);
+}
+
+static void volume_init(void) {
+    int v = VOLUME_DEFAULT;
+    FILE *f = fopen(VOLUME_FILE, "r");
+    if (f) {
+        int x = -1;
+        if (fscanf(f, "%d", &x) == 1 && x >= 0 && x <= 99) v = x;
+        fclose(f);
+    }
+    pthread_mutex_lock(&g_vol_mu);
+    g_volume = v;
+    pthread_mutex_unlock(&g_vol_mu);
+    volume_set_level(v);
+}
+
+static void volume_adjust(int delta) {
+    pthread_mutex_lock(&g_vol_mu);
+    int v = g_volume + delta;
+    if (v < 0) v = 0;
+    if (v > 99) v = 99;
+    g_volume = v;
+    volume_set_level(v);
+    pthread_mutex_unlock(&g_vol_mu);
+    FILE *f = fopen(VOLUME_FILE, "w");
+    if (f) {
+        fprintf(f, "%d\n", v);
+        fclose(f);
+    }
+    broadcastf("{\"type\":\"volume\",\"volume\":%d}", v);
 }
 
 /* ------------------------------------------------------------------ */
@@ -515,6 +564,19 @@ static int json_get_int(const char *s, const char *key, int *out) {
 /* forward declarations */
 static void camera_start(void);
 static void camera_stop(void);
+static int screen_is_locked(void);
+static void screen_unlock(void);
+static void power_lock_set_enabled(int enabled);
+static long long screen_auto_sleep_remaining_ms(void);
+static void wifi_get_state(int *connected, char *ip, size_t ipn);
+static void trigger_battery_upload(void);
+static void hermes_record_start(void);
+static void hermes_record_stop(void);
+static void hermes_record_cancel(void);
+static int hermes_net_ready(void);
+static void hermes_net_wake(void);
+static void hermes_net_resume(void);
+static void hermes_net_mark_down(void);
 static void mic_set_wanted(int want);
 static void mic_request_playback(void);
 static void speaker_request(void);
@@ -565,11 +627,33 @@ static void handle_command(const char *msg) {
         wifi_start();
     } else if (strcmp(type, "poweroff") == 0) {
         do_poweroff();
+    } else if (strcmp(type, "hermes_record_start") == 0) {
+        hermes_record_start();
+    } else if (strcmp(type, "hermes_record_stop") == 0) {
+        hermes_record_stop();
+    } else if (strcmp(type, "hermes_record_cancel") == 0) {
+        hermes_record_cancel();
+    } else if (strcmp(type, "hermes_net_check") == 0) {
+        hermes_net_wake();
+    } else if (strcmp(type, "unlock") == 0) {
+        screen_unlock();
+    } else if (strcmp(type, "lock_enable") == 0) {
+        int v = 1;
+        if (json_get_int(msg, "enabled", &v) == 0) {
+            power_lock_set_enabled(v);
+        }
     } else if (strcmp(type, "get_status") == 0) {
         struct stat st;
         int adb_on = (stat(ADP_ON_FILE, &st) == 0);
-        broadcastf("{\"type\":\"status\",\"led\":%d,\"adb\":%s}",
-                   g_led_brightness, adb_on ? "true" : "false");
+        int wconn = 0; char wip[32] = "";
+        wifi_get_state(&wconn, wip, sizeof(wip));
+        pthread_mutex_lock(&g_vol_mu); int vol = g_volume; pthread_mutex_unlock(&g_vol_mu);
+        broadcastf("{\"type\":\"status\",\"led\":%d,\"adb\":%s,\"locked\":%d,"
+                   "\"auto_sleep_ms\":%lld,\"wifi\":%d,\"wifi_ip\":\"%s\",\"volume\":%d,\"hermes_net\":%d}",
+                   g_led_brightness, adb_on ? "true" : "false",
+                   screen_is_locked() ? 1 : 0,
+                   screen_auto_sleep_remaining_ms(), wconn, wip, vol,
+                   hermes_net_ready());
     }
 }
 
@@ -578,8 +662,15 @@ static void ws_client_loop(int fd) {
     {
         struct stat st;
         int adb_on = (stat(ADP_ON_FILE, &st) == 0);
-        broadcastf("{\"type\":\"hello\",\"led\":%d,\"adb\":%s}",
-                   g_led_brightness, adb_on ? "true" : "false");
+        int wconn = 0; char wip[32] = "";
+        wifi_get_state(&wconn, wip, sizeof(wip));
+        pthread_mutex_lock(&g_vol_mu); int vol = g_volume; pthread_mutex_unlock(&g_vol_mu);
+        broadcastf("{\"type\":\"hello\",\"led\":%d,\"adb\":%s,\"locked\":%d,"
+                   "\"auto_sleep_ms\":%lld,\"wifi\":%d,\"wifi_ip\":\"%s\",\"volume\":%d,\"hermes_net\":%d}",
+                   g_led_brightness, adb_on ? "true" : "false",
+                   screen_is_locked() ? 1 : 0,
+                   screen_auto_sleep_remaining_ms(), wconn, wip, vol,
+                   hermes_net_ready());
     }
 
     while (!g_stop) {
@@ -757,6 +848,310 @@ static void ws_server_loop(void) {
 /* Input keys (evdev)                                                  */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Power-key screen lock + suspend-to-RAM                              */
+/* ------------------------------------------------------------------ */
+
+#define BL_DIR "/sys/class/backlight/backlight"
+#define POWER_STATE_PATH "/sys/power/state"
+#define POWER_KEY_LOCK_MS 1500
+
+static pthread_mutex_t g_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_suspend_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_screen_locked = 0;
+static int g_power_lock_enabled = 1;
+static int g_saved_brightness = 200;
+static int g_power_down = 0;
+static long long g_power_down_ms = 0;
+static int g_wake_ignore = 0;
+static int g_wake_saw_press = 0;
+static long long g_wake_ignore_until = 0;
+#define LOCKED_SLEEP_SECS 10
+#define IDLE_LOCK_SECS 60
+/* While locked and awake (after resume), resuspend automatically if the user
+ * does not unlock within this window. 0 means no timer armed (suspended). */
+static long long g_auto_sleep_deadline_ms = 0;
+/* While unlocked, lock+suspend after the same inactivity timeout. Any key or
+ * touchscreen activity pushes this deadline forward. */
+static long long g_auto_lock_deadline_ms = 0;
+
+static int screen_is_locked(void) {
+    pthread_mutex_lock(&g_lock_mu);
+    int v = g_screen_locked;
+    pthread_mutex_unlock(&g_lock_mu);
+    return v;
+}
+
+static void power_lock_set_enabled(int enabled) {
+    pthread_mutex_lock(&g_lock_mu);
+    g_power_lock_enabled = enabled ? 1 : 0;
+    if (!g_screen_locked) {
+        g_auto_lock_deadline_ms = g_power_lock_enabled
+            ? now_ms() + (long long)IDLE_LOCK_SECS * 1000LL : 0;
+    }
+    pthread_mutex_unlock(&g_lock_mu);
+}
+
+static void activity_ping(void) {
+    long long now = now_ms();
+    pthread_mutex_lock(&g_lock_mu);
+    if (!g_screen_locked && g_power_lock_enabled) {
+        g_auto_lock_deadline_ms = now + (long long)IDLE_LOCK_SECS * 1000LL;
+    }
+    pthread_mutex_unlock(&g_lock_mu);
+}
+
+static int power_lock_enabled(void) {
+    pthread_mutex_lock(&g_lock_mu);
+    int v = g_power_lock_enabled;
+    pthread_mutex_unlock(&g_lock_mu);
+    return v;
+}
+
+static long long screen_auto_sleep_remaining_ms(void) {
+    pthread_mutex_lock(&g_lock_mu);
+    long long rem = 0;
+    if (g_screen_locked && g_auto_sleep_deadline_ms > 0) {
+        rem = g_auto_sleep_deadline_ms - now_ms();
+        if (rem < 0) rem = 0;
+    }
+    pthread_mutex_unlock(&g_lock_mu);
+    return rem;
+}
+
+static void broadcast_lock_state(void) {
+    pthread_mutex_lock(&g_lock_mu);
+    int locked = g_screen_locked;
+    long long rem = 0;
+    if (locked && g_auto_sleep_deadline_ms > 0) {
+        rem = g_auto_sleep_deadline_ms - now_ms();
+        if (rem < 0) rem = 0;
+    }
+    pthread_mutex_unlock(&g_lock_mu);
+    broadcastf("{\"type\":\"lock_state\",\"locked\":%d,\"auto_sleep_ms\":%lld}",
+               locked ? 1 : 0, rem);
+}
+
+static void backlight_set(int on) {
+    char b[16];
+    if (on) {
+        write_file_str(BL_DIR "/bl_power", "0\n");
+        snprintf(b, sizeof(b), "%d\n", g_saved_brightness);
+        write_file_str(BL_DIR "/brightness", b);
+    } else {
+        write_file_str(BL_DIR "/brightness", "0\n");
+        write_file_str(BL_DIR "/bl_power", "1\n");
+    }
+}
+
+static void backlight_init(void) {
+    long v = read_file_long(BL_DIR "/brightness");
+    if (v > 0 && v <= 255) g_saved_brightness = (int)v;
+    else g_saved_brightness = 200;
+    char b[16];
+    snprintf(b, sizeof(b), "%d\n", g_saved_brightness);
+    write_file_str(BL_DIR "/bl_power", "0\n");
+    write_file_str(BL_DIR "/brightness", b);
+    fprintf(stderr, "[helper] backlight init brightness=%d\n", g_saved_brightness);
+}
+
+static void screen_do_unlock(void) {
+    pthread_mutex_lock(&g_lock_mu);
+    int was = g_screen_locked;
+    g_screen_locked = 0;
+    g_auto_sleep_deadline_ms = 0;
+    if (g_power_lock_enabled)
+        g_auto_lock_deadline_ms = now_ms() + (long long)IDLE_LOCK_SECS * 1000LL;
+    else
+        g_auto_lock_deadline_ms = 0;
+    pthread_mutex_unlock(&g_lock_mu);
+    if (was) {
+        backlight_set(1);
+        broadcast_lock_state();
+        fprintf(stderr, "[helper] screen unlocked\n");
+        fflush(stderr);
+        trigger_battery_upload();
+        hermes_net_wake();
+    }
+}
+
+static void screen_unlock(void) {
+    screen_do_unlock();
+}
+
+/* Suspend with the lock screen kept up. Caller must have g_screen_locked = 1.
+ * On resume arms the 30s auto-sleep countdown. */
+static void screen_suspend_locked(const char *reason) {
+    pthread_mutex_lock(&g_suspend_mu);
+    if (!screen_is_locked()) {
+        pthread_mutex_unlock(&g_suspend_mu);
+        return;
+    }
+    pthread_mutex_lock(&g_lock_mu);
+    g_auto_sleep_deadline_ms = 0;
+    g_auto_lock_deadline_ms = 0;
+    pthread_mutex_unlock(&g_lock_mu);
+
+    led_set(0);
+    camera_stop();
+    mic_set_wanted(0);
+    broadcast_lock_state();
+    /* Let QML render the lock overlay/countdown before the panel goes dark. */
+    sleep_ms(150);
+    if (!screen_is_locked()) {
+        /* Unlocked during the grace period: cancel suspend. */
+        backlight_set(1);
+        broadcast_lock_state();
+        pthread_mutex_unlock(&g_suspend_mu);
+        return;
+    }
+    backlight_set(0);
+    sync();
+    sleep_ms(30);
+
+    fprintf(stderr, "[helper] entering suspend (%s)\n", reason);
+    fflush(stderr);
+    int fd = open(POWER_STATE_PATH, O_WRONLY);
+    int ok = 0;
+    if (fd >= 0) {
+        ssize_t w = write(fd, "mem", 3);
+        if (w == 3) ok = 1;
+        else fprintf(stderr, "[helper] suspend write failed: w=%zd errno=%d\n", w, errno);
+        close(fd);
+    } else {
+        fprintf(stderr, "[helper] open %s failed: errno=%d\n", POWER_STATE_PATH, errno);
+    }
+
+    /* Resumed (or suspend failed): stay locked, arm auto-sleep timer. */
+    g_wake_ignore = 1;
+    g_wake_saw_press = 0;
+    g_wake_ignore_until = now_ms() + 800;
+    g_power_down = 0;
+    pthread_mutex_lock(&g_lock_mu);
+    if (g_screen_locked)
+        g_auto_sleep_deadline_ms = now_ms() + (long long)LOCKED_SLEEP_SECS * 1000LL;
+    pthread_mutex_unlock(&g_lock_mu);
+    fprintf(stderr, "[helper] resumed from suspend (%s, ok=%d), auto-sleep=%ds\n",
+            reason, ok, LOCKED_SLEEP_SECS);
+    fflush(stderr);
+    {
+        char *wa[] = { "/opt/factorytest/wifi_connect.sh", NULL };
+        spawn_background(wa, "/tmp/factorytest_wifi_launch.log");
+    }
+    hermes_net_resume();
+    broadcast_lock_state();
+    if (!ok) sleep_ms(20);
+    else sleep_ms(150);
+    backlight_set(1);
+    broadcast_lock_state();
+    pthread_mutex_unlock(&g_suspend_mu);
+}
+
+/* Called on short power-key release while awake and unlocked. Blocks through
+ * suspend and returns after resume; the lock screen stays up for the next
+ * unlock press/touch. */
+static void screen_lock_and_sleep(void) {
+    pthread_mutex_lock(&g_lock_mu);
+    if (g_screen_locked) {
+        pthread_mutex_unlock(&g_lock_mu);
+        return;
+    }
+    g_screen_locked = 1;
+    g_auto_sleep_deadline_ms = 0;
+    g_auto_lock_deadline_ms = 0;
+    pthread_mutex_unlock(&g_lock_mu);
+    broadcast_lock_state();
+    screen_suspend_locked("power-key");
+}
+
+/* Called by the watchdog after 30s without any key/touch activity while
+ * unlocked. Locks and suspends just like a short power-key press. */
+static void screen_idle_lock_and_sleep(void) {
+    pthread_mutex_lock(&g_lock_mu);
+    if (g_screen_locked || !g_power_lock_enabled) {
+        g_auto_lock_deadline_ms = 0;
+        pthread_mutex_unlock(&g_lock_mu);
+        return;
+    }
+    g_screen_locked = 1;
+    g_auto_sleep_deadline_ms = 0;
+    g_auto_lock_deadline_ms = 0;
+    pthread_mutex_unlock(&g_lock_mu);
+    fprintf(stderr, "[helper] idle timeout (%ds), auto-locking\n", IDLE_LOCK_SECS);
+    fflush(stderr);
+    broadcast_lock_state();
+    screen_suspend_locked("idle-timeout");
+}
+
+/* Watchdog: while awake on the lock screen, re-suspend after 30s without
+ * unlocking. QML only displays the countdown; this timer is authoritative. */
+static void *lock_watchdog_thread(void *arg) {
+    (void)arg;
+    while (!g_stop) {
+        sleep_ms(200);
+        if (g_stop) break;
+        long long now = now_ms();
+        int due_sleep = 0, due_lock = 0;
+        pthread_mutex_lock(&g_lock_mu);
+        if (g_screen_locked && g_auto_sleep_deadline_ms > 0 &&
+            now >= g_auto_sleep_deadline_ms) {
+            g_auto_sleep_deadline_ms = 0;
+            due_sleep = 1;
+        } else if (!g_screen_locked && g_power_lock_enabled &&
+                   g_auto_lock_deadline_ms > 0 &&
+                   now >= g_auto_lock_deadline_ms) {
+            g_auto_lock_deadline_ms = 0;
+            due_lock = 1;
+        }
+        pthread_mutex_unlock(&g_lock_mu);
+        if (due_lock) {
+            screen_idle_lock_and_sleep();
+        } else if (due_sleep) {
+            fprintf(stderr, "[helper] auto-sleep timeout (%ds)\n", LOCKED_SLEEP_SECS);
+            fflush(stderr);
+            screen_suspend_locked("auto-timeout");
+        }
+    }
+    return NULL;
+}
+
+/* Power key state machine. Returns:
+ * 0 = normal key event (broadcast to QML)
+ * 1 = consumed wake echo (do not broadcast, no action)
+ * 2 = broadcast release, then lock+sleep
+ * 3 = broadcast release, then unlock */
+static int power_key_event(int pressed) {
+    long long now = now_ms();
+    if (g_wake_ignore) {
+        if (now > g_wake_ignore_until) {
+            g_wake_ignore = 0;
+            g_wake_saw_press = 0;
+        } else {
+            if (pressed) {
+                g_wake_saw_press = 1;
+            } else if (g_wake_saw_press) {
+                g_wake_ignore = 0;
+                g_wake_saw_press = 0;
+            } else {
+                g_wake_ignore = 0;
+            }
+            return 1;
+        }
+    }
+    if (pressed) {
+        g_power_down = 1;
+        g_power_down_ms = now;
+        return 0;
+    }
+    if (!g_power_down) return 0;
+    long long dur = now - g_power_down_ms;
+    g_power_down = 0;
+    if (dur > POWER_KEY_LOCK_MS) return 0;
+    if (screen_is_locked()) return 3;
+    if (!power_lock_enabled()) return 0;
+    return 2;
+}
+
 struct input_event_raw {
     uint64_t tv_sec;
     uint64_t tv_usec;
@@ -772,6 +1167,7 @@ struct key_dev {
 
 static const struct key_dev KEY_DEVS[] = {
     { "/dev/input/event0", "power" },
+    { "/dev/input/event1", "touch" },
     { "/dev/input/event2", "vol" },
     { "/dev/input/event3", "switch" },
 };
@@ -806,11 +1202,31 @@ static void *key_thread(void *arg) {
             struct input_event_raw ev;
             ssize_t r = read(fd, &ev, sizeof(ev));
             if (r == (ssize_t)sizeof(ev)) {
+                if (strcmp(kd->label, "touch") == 0) {
+                    /* Any touchscreen contact/finger movement counts as activity */
+                    if (ev.type == 3 /* EV_ABS */ ||
+                        (ev.type == 1 && ev.value != 0)) {
+                        activity_ping();
+                    }
+                    continue;
+                }
                 if (ev.type == 1) { /* EV_KEY */
                     if (ev.value == 2) continue; /* autorepeat */
                     const char *name = key_name(ev.code);
                     if (name) {
                         int pressed = ev.value ? 1 : 0;
+                        if (pressed) activity_ping();
+                        if (strcmp(kd->label, "power") == 0 && ev.code == 116) {
+                            int action = power_key_event(pressed);
+                            if (action == 1) continue; /* wake echo */
+                            broadcastf("{\"type\":\"key\",\"code\":%u,\"name\":\"%s\",\"pressed\":%d}",
+                                       (unsigned)ev.code, name, pressed);
+                            if (action == 2) screen_lock_and_sleep();
+                            else if (action == 3) screen_do_unlock();
+                            continue;
+                        }
+                        if (pressed && ev.code == 115) volume_adjust(10);
+                        else if (pressed && ev.code == 114) volume_adjust(-10);
                         broadcastf("{\"type\":\"key\",\"code\":%u,\"name\":\"%s\",\"pressed\":%d}",
                                    (unsigned)ev.code, name, pressed);
                     }
@@ -1452,6 +1868,1256 @@ static volatile int g_bt_busy = 0;
 static volatile int g_bt_scan_busy = 0;
 static volatile int g_wifi_busy = 0;
 
+/* ------------------------------------------------------------------ */
+/* WiFi connection state monitor (shown on lock screen)                */
+/* ------------------------------------------------------------------ */
+
+static int g_wifi_conn = 0;
+static char g_wifi_ip[32] = "";
+static pthread_mutex_t g_wifi_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int wifi_has_default_route_wlan0(void) {
+    FILE *f = fopen("/proc/net/route", "r");
+    if (!f) return 0;
+    char line[256];
+    int found = 0;
+    if (fgets(line, sizeof(line), f)) { /* header */ }
+    while (fgets(line, sizeof(line), f)) {
+        char iface[32], dest[16], gw[16], flags[16];
+        if (sscanf(line, "%31s %15s %15s %15s", iface, dest, gw, flags) == 4) {
+            if (strcmp(iface, "wlan0") == 0 && strcmp(dest, "00000000") == 0) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static int wifi_read_ip(char *out, size_t n) {
+    int ok = 0;
+    if (n) out[0] = 0;
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) == 0) {
+        for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            if (strcmp(ifa->ifa_name, "wlan0") != 0) continue;
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            unsigned long a = ntohl(sin->sin_addr.s_addr);
+            if (a == 0 || ((a >> 16) & 0xFFFF) == 0xA9FE) continue; /* 169.254.x.x */
+            snprintf(out, n, "%lu.%lu.%lu.%lu",
+                     (a >> 24) & 255, (a >> 16) & 255, (a >> 8) & 255, a & 255);
+            ok = 1;
+            break;
+        }
+        freeifaddrs(ifas);
+    }
+    if (ok && !wifi_has_default_route_wlan0()) ok = 0;
+    return ok;
+}
+
+static void wifi_get_state(int *connected, char *ip, size_t ipn) {
+    pthread_mutex_lock(&g_wifi_mu);
+    if (connected) *connected = g_wifi_conn;
+    if (ip && ipn) snprintf(ip, ipn, "%s", g_wifi_ip);
+    pthread_mutex_unlock(&g_wifi_mu);
+}
+
+static void *wifi_monitor_thread(void *arg) {
+    (void)arg;
+    while (!g_stop) {
+        char ip[32];
+        int conn = wifi_read_ip(ip, sizeof(ip));
+        int changed = 0;
+        pthread_mutex_lock(&g_wifi_mu);
+        if (conn != g_wifi_conn || strcmp(ip, g_wifi_ip) != 0) changed = 1;
+        g_wifi_conn = conn;
+        snprintf(g_wifi_ip, sizeof(g_wifi_ip), "%s", ip);
+        pthread_mutex_unlock(&g_wifi_mu);
+        if (changed) {
+            broadcastf("{\"type\":\"wifi_link\",\"connected\":%d,\"ip\":\"%s\"}",
+                       conn, ip);
+        }
+        sleep_ms(1000);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Battery log upload on unlock (HTTP POST over WiFi)                  */
+/* ------------------------------------------------------------------ */
+
+#define UPLOAD_URL_FILE "/opt/factorytest/upload_url"
+#define UPLOAD_DEFAULT_URL "http://172.17.13.178:18080"
+#define BATTERY_CSV_PATH "/mnt/sdcard/tr205/battery_monitor.csv"
+#define BATTERY_SUM_PATH "/mnt/sdcard/tr205/battery_summary.txt"
+
+static pthread_mutex_t g_upload_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_upload_busy = 0;
+
+static int http_connect_timeout(const char *host, int port, int timeout_ms) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    if (rc < 0 && errno == EINPROGRESS) {
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        rc = poll(&pfd, 1, timeout_ms);
+        if (rc > 0) {
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0) rc = -1;
+            else rc = 0;
+        } else {
+            rc = -1;
+        }
+    } else if (rc < 0) {
+        rc = -1;
+    }
+    if (rc < 0) {
+        close(fd);
+        return -1;
+    }
+    fcntl(fd, F_SETFL, flags);
+    struct timeval tv;
+    tv.tv_sec = 4; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+static int http_post_file(const char *base_url, const char *endpoint,
+                          const char *filepath) {
+    if (strncmp(base_url, "http://", 7) != 0) return -1;
+    const char *hp = base_url + 7;
+    const char *slash = strchr(hp, '/');
+    const char *end = slash ? slash : hp + strlen(hp);
+    const char *colon = memchr(hp, ':', (size_t)(end - hp));
+    char host[64] = "";
+    int port = 80;
+    size_t hlen = colon ? (size_t)(colon - hp) : (size_t)(end - hp);
+    if (hlen == 0 || hlen >= sizeof(host)) return -1;
+    memcpy(host, hp, hlen);
+    host[hlen] = 0;
+    if (colon) port = atoi(colon + 1);
+    char basepath[128] = "";
+    if (slash) {
+        size_t plen = strlen(slash);
+        if (plen >= sizeof(basepath)) plen = sizeof(basepath) - 1;
+        memcpy(basepath, slash, plen);
+        basepath[plen] = 0;
+        size_t bl = strlen(basepath);
+        while (bl > 0 && basepath[bl - 1] == '/') basepath[--bl] = 0;
+    }
+
+    FILE *f = fopen(filepath, "rb");
+    if (!f) return -2;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -2; }
+    long sz = ftell(f);
+    if (sz < 0 || sz > 8 * 1024 * 1024) { fclose(f); return -2; }
+    rewind(f);
+    char *body = (char *)malloc((size_t)sz + 1);
+    if (!body) { fclose(f); return -2; }
+    size_t nread = fread(body, 1, (size_t)sz, f);
+    fclose(f);
+    if (nread != (size_t)sz) { free(body); return -2; }
+
+    int fd = http_connect_timeout(host, port, 2500);
+    if (fd < 0) { free(body); return -1; }
+    char path[384];
+    snprintf(path, sizeof(path), "%s%s", basepath, endpoint);
+    char hdr[768];
+    int hlen2 = snprintf(hdr, sizeof(hdr),
+        "POST %s HTTP/1.0\r\nHost: %s:%d\r\nContent-Type: text/plain\r\n"
+        "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+        path, host, port, (size_t)sz);
+    int ok = 0;
+    size_t sent = 0;
+    if (hlen2 > 0) {
+        while (sent < (size_t)hlen2) {
+            ssize_t w = send(fd, hdr + sent, (size_t)hlen2 - sent, MSG_NOSIGNAL);
+            if (w < 0) { if (errno == EINTR) continue; break; }
+            if (w == 0) break;
+            sent += (size_t)w;
+        }
+    }
+    if (sent == (size_t)hlen2) {
+        sent = 0;
+        while (sent < nread) {
+            ssize_t w = send(fd, body + sent, nread - sent, MSG_NOSIGNAL);
+            if (w < 0) { if (errno == EINTR) continue; break; }
+            if (w == 0) break;
+            sent += (size_t)w;
+        }
+        if (sent == nread) {
+            char resp[512];
+            size_t rlen = 0;
+            while (rlen + 1 < sizeof(resp)) {
+                ssize_t r = recv(fd, resp + rlen, sizeof(resp) - 1 - rlen, 0);
+                if (r <= 0) break;
+                rlen += (size_t)r;
+            }
+            resp[rlen] = 0;
+            if (strstr(resp, " 200 ") || strstr(resp, " 201 ") || strstr(resp, " 204 "))
+                ok = 1;
+        }
+    }
+    close(fd);
+    free(body);
+    return ok ? 0 : -1;
+}
+
+static void *battery_upload_thread(void *arg) {
+    (void)arg;
+    /* Give battery_monitor.sh time to log its post-resume sample/GAP row. */
+    sleep_ms(2500);
+    int wconn = 0;
+    char ip[32] = "";
+    long long t0 = now_ms();
+    while (now_ms() - t0 < 10000) {
+        wifi_get_state(&wconn, ip, sizeof(ip));
+        if (wconn) break;
+        sleep_ms(500);
+    }
+    char url[256] = "";
+    if (read_file_str(UPLOAD_URL_FILE, url, sizeof(url)) < 0 || url[0] == 0) {
+        snprintf(url, sizeof(url), "%s", UPLOAD_DEFAULT_URL);
+    }
+    size_t ul = strlen(url);
+    while (ul > 0 && (url[ul - 1] == ' ' || url[ul - 1] == '\t' || url[ul - 1] == '\r'))
+        url[--ul] = 0;
+    fprintf(stderr, "[helper] uploading battery log to %s (wifi=%d ip=%s)\n",
+            url, wconn, ip);
+    fflush(stderr);
+    int ok_csv = http_post_file(url, "/upload/battery_monitor.csv", BATTERY_CSV_PATH);
+    int ok_sum = http_post_file(url, "/upload/battery_summary.txt", BATTERY_SUM_PATH);
+    for (int i = 0; i < 2 && (ok_csv != 0 || ok_sum != 0); i++) {
+        sleep_ms(2000);
+        if (ok_csv != 0) ok_csv = http_post_file(url, "/upload/battery_monitor.csv", BATTERY_CSV_PATH);
+        if (ok_sum != 0) ok_sum = http_post_file(url, "/upload/battery_summary.txt", BATTERY_SUM_PATH);
+    }
+    fprintf(stderr, "[helper] battery upload done csv=%s summary=%s\n",
+            ok_csv == 0 ? "ok" : "fail", ok_sum == 0 ? "ok" : "fail");
+    fflush(stderr);
+    FILE *sf = fopen("/mnt/sdcard/tr205/battery_upload_status.txt", "w");
+    if (sf) {
+        fprintf(sf, "time=%ld url=%s wifi=%d ip=%s csv=%s summary=%s\n",
+                (long)time(NULL), url, wconn, ip,
+                ok_csv == 0 ? "ok" : "fail", ok_sum == 0 ? "ok" : "fail");
+        fclose(sf);
+    }
+    pthread_mutex_lock(&g_upload_mu);
+    g_upload_busy = 0;
+    pthread_mutex_unlock(&g_upload_mu);
+    return NULL;
+}
+
+static void trigger_battery_upload(void) {
+    pthread_mutex_lock(&g_upload_mu);
+    if (g_upload_busy) {
+        pthread_mutex_unlock(&g_upload_mu);
+        return;
+    }
+    g_upload_busy = 1;
+    pthread_mutex_unlock(&g_upload_mu);
+    pthread_t th;
+    if (pthread_create(&th, NULL, battery_upload_thread, NULL) == 0) {
+        pthread_detach(th);
+    } else {
+        pthread_mutex_lock(&g_upload_mu);
+        g_upload_busy = 0;
+        pthread_mutex_unlock(&g_upload_mu);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Hermes voice assistant: push-to-talk WAV -> NAS/host over Tailscale */
+/* ------------------------------------------------------------------ */
+
+#define HERMES_TARGET_FILE "/opt/factorytest/hermes_target"
+#define HERMES_TARGET_DEFAULT "100.77.77.100:18081"
+#define HERMES_PROXY_HOST "127.0.0.1"
+#define HERMES_PROXY_PORT 1055
+#define HERMES_WAV_PATH "/tmp/hermes_ask.wav"
+#define HERMES_MAX_REC_MS 120000 /* 2 min: long recitations / multi-sentence queries */
+
+static pthread_mutex_t g_hermes_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_hermes_active = 0;
+static int g_hermes_stop_req = 0;
+static int g_hermes_cancel_req = 0;
+static long long g_hermes_release_ms = 0;
+static long long g_hermes_start_ms = 0;
+
+static int hermes_send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (n == 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static int hermes_recv_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (n == 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+/* Length-prefixed PCM frame: 4-byte big-endian length followed by payload. */
+static int hermes_send_frame(int fd, const void *data, size_t len) {
+    uint32_t n = htonl((uint32_t)len);
+    if (hermes_send_all(fd, &n, 4) < 0) return -1;
+    if (len > 0 && hermes_send_all(fd, data, len) < 0) return -1;
+    return 0;
+}
+
+/* Connect to target via the pen's Tailscale userspace SOCKS5 proxy. */
+static int hermes_socks5_connect(const char *host, int port) {
+    int fd = http_connect_timeout(HERMES_PROXY_HOST, HERMES_PROXY_PORT, 2500);
+    if (fd < 0) return -1;
+    /* Keep the handshake short so a cold Tailscale path can be retried quickly. */
+    struct timeval tv;
+    tv.tv_sec = 8; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    uint8_t greet[3] = { 0x05, 0x01, 0x00 };
+    if (hermes_send_all(fd, greet, 3) < 0) { close(fd); return -1; }
+    uint8_t rep[2];
+    if (hermes_recv_exact(fd, rep, 2) < 0 || rep[0] != 5 || rep[1] != 0) {
+        close(fd); return -1;
+    }
+    struct sockaddr_in tgt;
+    memset(&tgt, 0, sizeof(tgt));
+    tgt.sin_family = AF_INET;
+    if (inet_pton(AF_INET, host, &tgt.sin_addr) != 1) { close(fd); return -1; }
+    uint8_t req[10];
+    req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 1;
+    memcpy(req + 4, &tgt.sin_addr.s_addr, 4);
+    uint16_t pn = htons((uint16_t)port);
+    memcpy(req + 8, &pn, 2);
+    if (hermes_send_all(fd, req, 10) < 0) { close(fd); return -1; }
+    uint8_t hdr[4];
+    if (hermes_recv_exact(fd, hdr, 4) < 0 || hdr[0] != 5 || hdr[1] != 0) {
+        close(fd); return -1;
+    }
+    if (hdr[3] == 1) {
+        uint8_t skip[6];
+        if (hermes_recv_exact(fd, skip, 6) < 0) { close(fd); return -1; }
+    } else if (hdr[3] == 3) {
+        uint8_t l = 0;
+        if (hermes_recv_exact(fd, &l, 1) < 0) { close(fd); return -1; }
+        uint8_t skip[260];
+        if (hermes_recv_exact(fd, skip, (size_t)l + 2) < 0) { close(fd); return -1; }
+    } else if (hdr[3] == 4) {
+        uint8_t skip[18];
+        if (hermes_recv_exact(fd, skip, 18) < 0) { close(fd); return -1; }
+    } else {
+        close(fd); return -1;
+    }
+    struct timeval long_tv;
+    long_tv.tv_sec = 120; long_tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &long_tv, sizeof(long_tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &long_tv, sizeof(long_tv));
+    return fd;
+}
+
+static void hermes_get_target(char *host, size_t hostsz, int *port) {
+    char line[128] = "";
+    if (read_file_str(HERMES_TARGET_FILE, line, sizeof(line)) < 0 || !line[0]) {
+        snprintf(line, sizeof(line), "%s", HERMES_TARGET_DEFAULT);
+    }
+    char *colon = strchr(line, ':');
+    if (colon) {
+        *colon = 0;
+        snprintf(host, hostsz, "%s", line);
+        *port = atoi(colon + 1);
+    } else {
+        snprintf(host, hostsz, "%s", line);
+        *port = 18081;
+    }
+    if (!host[0] || *port <= 0) {
+        snprintf(host, hostsz, "100.77.77.100");
+        *port = 18081;
+    }
+}
+
+/* Open a streaming connection via the Tailscale SOCKS5 proxy. */
+static int hermes_open_stream_conn(char *host_out, size_t hostsz, int *port_out) {
+    char host[64];
+    int port = 18081;
+    hermes_get_target(host, sizeof(host), &port);
+    long long t0 = now_ms();
+    /* The first SOCKS dial after suspend can time out while Tailscale is still
+     * bringing the WireGuard path up; that attempt wakes the path, so retry. */
+    int fd = -1;
+    for (int attempt = 0; attempt < 3 && fd < 0; attempt++) {
+        if (attempt > 0) sleep_ms(600);
+        fd = hermes_socks5_connect(host, port);
+    }
+    if (fd >= 0) {
+        snprintf(host_out, hostsz, "%s", host);
+        *port_out = port;
+        fprintf(stderr, "[helper] hermes route=tailscale %s:%d (connect=%lldms)\n",
+                host, port, now_ms() - t0);
+        fflush(stderr);
+    }
+    return fd;
+}
+
+/* POST WAV to the Hermes bridge via SOCKS5; returns JSON body in *out_body. */
+static int hermes_upload_wav(const char *path, char **out_body) {
+    *out_body = NULL;
+    char host[64];
+    int port = 18081;
+    hermes_get_target(host, sizeof(host), &port);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -2;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -2; }
+    long sz = ftell(f);
+    if (sz <= 44) { fclose(f); return -2; }
+    rewind(f);
+
+    int fd = hermes_socks5_connect(host, port);
+    if (fd < 0) { fclose(f); return -3; }
+
+    char hdr[512];
+    int hn = snprintf(hdr, sizeof(hdr),
+        "POST /api/v1/ask_audio HTTP/1.0\r\nHost: %s:%d\r\n"
+        "Content-Type: audio/wav\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n",
+        host, port, sz);
+    if (hn <= 0 || hermes_send_all(fd, hdr, (size_t)hn) < 0) {
+        fclose(f); close(fd); return -4;
+    }
+    uint8_t buf[4096];
+    size_t nr;
+    while ((nr = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (hermes_send_all(fd, buf, nr) < 0) {
+            fclose(f); close(fd); return -4;
+        }
+    }
+    fclose(f);
+
+    size_t cap = 65536, used = 0;
+    char *resp = (char *)malloc(cap);
+    if (!resp) { close(fd); return -5; }
+    for (;;) {
+        char tmp[4096];
+        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        if (used + (size_t)n + 1 > cap) {
+            if (cap >= 524288) break;
+            size_t ncap = cap * 2;
+            char *nr2 = (char *)realloc(resp, ncap);
+            if (!nr2) break;
+            resp = nr2;
+            cap = ncap;
+        }
+        memcpy(resp + used, tmp, (size_t)n);
+        used += (size_t)n;
+    }
+    close(fd);
+    if (used == 0) { free(resp); return -5; }
+    resp[used] = 0;
+    char *hdr_end = strstr(resp, "\r\n\r\n");
+    if (!hdr_end) { free(resp); return -5; }
+    char *sp = strchr(resp, ' ');
+    int code = sp ? atoi(sp + 1) : 0;
+    char *body = strdup(hdr_end + 4);
+    free(resp);
+    if (!body) return -5;
+    if (code < 200 || code >= 300) {
+        if (body[0] != '{') {
+            free(body);
+            return -6;
+        }
+    }
+    *out_body = body;
+    return 0;
+}
+
+static void hermes_forward_event_line(const char *line, int *terminal) {
+    if (!line || !line[0]) return;
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' ||
+                       line[len - 1] == ' ' || line[len - 1] == '\t')) {
+        len--;
+    }
+    if (len == 0) return;
+    if (len > 32000) len = 32000;
+    char *tmp = (char *)malloc(len + 1);
+    if (!tmp) return;
+    memcpy(tmp, line, len);
+    tmp[len] = 0;
+    if (strstr(tmp, "\"event\":\"done\"") || strstr(tmp, "\"event\":\"error\"")) {
+        *terminal = 1;
+    }
+    if (strstr(tmp, "\"event\":\"partial\"") && g_hermes_start_ms > 0) {
+        fprintf(stderr, "[helper] hermes partial %lldms after start\n",
+                now_ms() - g_hermes_start_ms);
+        fflush(stderr);
+    }
+    if (g_hermes_release_ms > 0 && strstr(tmp, "\"event\":\"recognized\"")) {
+        fprintf(stderr, "[helper] hermes recognized %lldms after release\n",
+                now_ms() - g_hermes_release_ms);
+        fflush(stderr);
+    }
+    size_t cap = len * 2 + 256;
+    char *msg = (char *)malloc(cap);
+    if (!msg) { free(tmp); return; }
+    size_t pos = 0;
+    pos += (size_t)snprintf(msg + pos, cap - pos,
+                            "{\"type\":\"hermes_event\",\"raw\":");
+    pos = jappend_quoted(msg, cap, pos, tmp);
+    if (pos + 2 < cap) {
+        msg[pos++] = '}';
+        msg[pos] = 0;
+    }
+    ws_send_text(msg);
+    free(msg);
+    free(tmp);
+}
+
+/* Read an NDJSON streaming response and forward each line to QML. Caller closes fd. */
+static int hermes_read_stream_response(int fd, int *terminal_out) {
+    *terminal_out = 0;
+    size_t hcap = 8192, hlen = 0;
+    char *hbuf = (char *)malloc(hcap);
+    size_t lcap = 131072, llen = 0;
+    char *line = (char *)malloc(lcap);
+    if (!hbuf || !line) {
+        free(hbuf); free(line); return -5;
+    }
+    int header_done = 0;
+    int status_code = 0;
+    int rc = 0;
+    for (;;) {
+        uint8_t chunk[4096];
+        ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            rc = -7;
+            break;
+        }
+        if (n == 0) break;
+        const uint8_t *p = chunk;
+        size_t rem = (size_t)n;
+        if (!header_done) {
+            while (rem > 0 && !header_done) {
+                if (hlen + 1 < hcap) hbuf[hlen++] = (char)*p;
+                p++; rem--;
+                if (hlen >= 4 && hbuf[hlen-4] == '\r' && hbuf[hlen-3] == '\n' &&
+                    hbuf[hlen-2] == '\r' && hbuf[hlen-1] == '\n') {
+                    hbuf[hlen] = 0;
+                    char *sp = strchr(hbuf, ' ');
+                    status_code = sp ? atoi(sp + 1) : 0;
+                    header_done = 1;
+                } else if (hlen >= hcap - 1) {
+                    rc = -8;
+                    header_done = 1;
+                }
+            }
+            if (rc != 0) break;
+        }
+        if (header_done) {
+            while (rem > 0) {
+                uint8_t c = *p++; rem--;
+                if (c == '\n') {
+                    if (llen < lcap) {
+                        line[llen] = 0;
+                        hermes_forward_event_line(line, terminal_out);
+                    }
+                    llen = 0;
+                } else if (c != '\r') {
+                    if (llen + 1 < lcap) line[llen++] = (char)c;
+                }
+            }
+        }
+    }
+    if (rc == 0 && header_done && llen > 0) {
+        line[llen] = 0;
+        hermes_forward_event_line(line, terminal_out);
+    }
+    free(hbuf);
+    free(line);
+    if (!header_done) return -8;
+    if (status_code < 200 || status_code >= 300) return -9;
+    return rc;
+}
+
+/* POST WAV to the streaming Hermes endpoint and forward NDJSON events to QML. */
+static int hermes_stream_wav(const char *path, int *terminal_out) {
+    *terminal_out = 0;
+    long long t0 = now_ms();
+    FILE *f = fopen(path, "rb");
+    if (!f) return -2;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -2; }
+    long sz = ftell(f);
+    if (sz <= 44) { fclose(f); return -2; }
+    rewind(f);
+
+    char host[64] = "";
+    int port = 18081;
+    int fd = hermes_open_stream_conn(host, sizeof(host), &port);
+    if (fd < 0) { fclose(f); return -3; }
+    long long t_conn = now_ms();
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 240; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    char hdr_req[512];
+    int hn = snprintf(hdr_req, sizeof(hdr_req),
+        "POST /api/v1/ask_audio_stream HTTP/1.0\r\nHost: %s:%d\r\n"
+        "Content-Type: audio/wav\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n",
+        host, port, sz);
+    if (hn <= 0 || hermes_send_all(fd, hdr_req, (size_t)hn) < 0) {
+        fprintf(stderr, "[helper] hermes send header failed at %lldms\n", now_ms() - t0);
+        fflush(stderr);
+        fclose(f); close(fd); return -4;
+    }
+    long long t_hdr = now_ms();
+    uint8_t buf[4096];
+    size_t nr;
+    while ((nr = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (hermes_send_all(fd, buf, nr) < 0) {
+            fprintf(stderr, "[helper] hermes send body failed at %lldms (conn=%lld hdr=%lld)\n",
+                    now_ms() - t0, t_conn - t0, t_hdr - t0);
+            fflush(stderr);
+            fclose(f); close(fd); return -4;
+        }
+    }
+    fclose(f);
+    fprintf(stderr, "[helper] hermes sent %ld bytes (conn=%lldms hdr=%lldms body=%lldms)\n",
+            sz, t_conn - t0, t_hdr - t0, now_ms() - t_hdr);
+    fflush(stderr);
+
+    int rc = hermes_read_stream_response(fd, terminal_out);
+    close(fd);
+    return rc;
+}
+
+static void hermes_send_result_raw(const char *body) {
+    size_t blen = strlen(body);
+    size_t cap = blen * 2 + 512;
+    char *msg = (char *)malloc(cap);
+    if (!msg) return;
+    size_t pos = 0;
+    pos += (size_t)snprintf(msg + pos, cap - pos,
+                            "{\"type\":\"hermes_result\",\"raw\":");
+    pos = jappend_quoted(msg, cap, pos, body);
+    if (pos + 2 < cap) {
+        msg[pos++] = '}';
+        msg[pos] = 0;
+    }
+    ws_send_text(msg);
+    free(msg);
+}
+
+static void hermes_send_errorf(const char *fmt, ...) {
+    char text[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    char msg[1600];
+    size_t cap = sizeof(msg), pos = 0;
+    pos += (size_t)snprintf(msg + pos, cap - pos,
+                            "{\"type\":\"hermes_error\",\"message\":");
+    pos = jappend_quoted(msg, cap, pos, text);
+    if (pos + 2 < cap) {
+        msg[pos++] = '}';
+        msg[pos] = 0;
+    }
+    ws_send_text(msg);
+}
+
+/* Background Tailscale/bridge readiness probe. QML disables talk until the
+ * end-to-end SOCKS path is actually working, and a probe runs while the pen is
+ * still on the lock screen after wake so the first request is not cold. */
+static pthread_mutex_t g_hnet_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_hnet_cv = PTHREAD_COND_INITIALIZER;
+static int g_hnet_ready = 0;
+static int g_hnet_wake = 1;
+static int g_hnet_started = 0;
+
+static int hermes_net_ready(void) {
+    pthread_mutex_lock(&g_hnet_mu);
+    int r = g_hnet_ready;
+    pthread_mutex_unlock(&g_hnet_mu);
+    return r;
+}
+
+static int hermes_net_probe_once(void) {
+    char host[64];
+    int port = 18081;
+    hermes_get_target(host, sizeof(host), &port);
+    int fd = hermes_socks5_connect(host, port);
+    if (fd < 0) return 0;
+    int ok = 0;
+    char req[256];
+    int n = snprintf(req, sizeof(req),
+        "GET /ping HTTP/1.0\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+        host, port);
+    if (n > 0 && hermes_send_all(fd, req, (size_t)n) == 0) {
+        struct timeval tv;
+        tv.tv_sec = 4; tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char buf[64];
+        ssize_t r = recv(fd, buf, sizeof(buf) - 1, 0);
+        if (r >= 4 && memcmp(buf, "HTTP", 4) == 0) ok = 1;
+    }
+    close(fd);
+    return ok;
+}
+
+static void *hermes_net_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        int do_probe = 0;
+        pthread_mutex_lock(&g_hnet_mu);
+        while (!g_hnet_wake) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 20;
+            int rc = pthread_cond_timedwait(&g_hnet_cv, &g_hnet_mu, &ts);
+            if (rc == ETIMEDOUT) { do_probe = 1; break; }
+        }
+        if (g_hnet_wake) {
+            g_hnet_wake = 0;
+            do_probe = 1;
+        }
+        pthread_mutex_unlock(&g_hnet_mu);
+        if (!do_probe) continue;
+        int ok = hermes_net_probe_once();
+        pthread_mutex_lock(&g_hnet_mu);
+        int changed = (g_hnet_ready != ok);
+        g_hnet_ready = ok;
+        pthread_mutex_unlock(&g_hnet_mu);
+        if (changed) {
+            broadcastf("{\"type\":\"hermes_net\",\"ready\":%d}", ok);
+            fprintf(stderr, "[helper] hermes net ready=%d\n", ok);
+            fflush(stderr);
+        }
+        if (!ok) {
+            sleep_ms(800);
+            pthread_mutex_lock(&g_hnet_mu);
+            g_hnet_wake = 1;
+            pthread_mutex_unlock(&g_hnet_mu);
+        }
+    }
+    return NULL;
+}
+
+static void hermes_net_wake_common(int reset_ready) {
+    int start = 0, changed = 0;
+    pthread_mutex_lock(&g_hnet_mu);
+    if (reset_ready && g_hnet_ready) {
+        g_hnet_ready = 0;
+        changed = 1;
+    }
+    g_hnet_wake = 1;
+    if (!g_hnet_started) {
+        g_hnet_started = 1;
+        start = 1;
+    }
+    pthread_cond_signal(&g_hnet_cv);
+    pthread_mutex_unlock(&g_hnet_mu);
+    if (changed) broadcastf("{\"type\":\"hermes_net\",\"ready\":0}");
+    if (start) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, hermes_net_thread, NULL) == 0) {
+            pthread_detach(th);
+        } else {
+            pthread_mutex_lock(&g_hnet_mu);
+            g_hnet_started = 0;
+            pthread_mutex_unlock(&g_hnet_mu);
+        }
+    }
+}
+
+static void hermes_net_wake(void) { hermes_net_wake_common(0); }
+static void hermes_net_resume(void) { hermes_net_wake_common(1); }
+static void hermes_net_mark_down(void) { hermes_net_wake_common(1); }
+
+typedef struct HermesJob {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    uint8_t *pcm;
+    size_t cap;
+    size_t len;
+    int refs;
+    int done;
+    int cancel;
+    int too_short;
+    int net_failed;
+} HermesJob;
+
+#define HERMES_PCM_END "TR205_PCM_END_V1\n"
+
+/* Lightweight 4-bit IMA ADPCM encoder: cuts live audio upload to 8 KB/s
+ * (16 kHz mono) so streaming stays real-time over the pen's slow Tailscale
+ * userspace upload path. Decoded back to 16-bit PCM on the host bridge. */
+static const int ADPCM_INDEX_TABLE[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8
+};
+static const int ADPCM_STEP_TABLE[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
+    598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707,
+    1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
+    5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635,
+    13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+
+typedef struct AdpcmEnc {
+    int predictor;
+    int index;
+} AdpcmEnc;
+
+static void adpcm_enc_init(AdpcmEnc *e) {
+    e->predictor = 0;
+    e->index = 0;
+}
+
+static int adpcm_enc_sample(AdpcmEnc *e, int16_t sample) {
+    int step = ADPCM_STEP_TABLE[e->index];
+    int diff = (int)sample - e->predictor;
+    int sign = 0;
+    if (diff < 0) { sign = 8; diff = -diff; }
+    int code = 0;
+    int delta = step >> 3;
+    if (diff >= step) { code |= 4; diff -= step; delta += step; }
+    if (diff >= (step >> 1)) { code |= 2; diff -= step >> 1; delta += step >> 1; }
+    if (diff >= (step >> 2)) { code |= 1; diff -= step >> 2; delta += step >> 2; }
+    if (sign) e->predictor -= delta;
+    else e->predictor += delta;
+    if (e->predictor > 32767) e->predictor = 32767;
+    else if (e->predictor < -32768) e->predictor = -32768;
+    e->index += ADPCM_INDEX_TABLE[code | sign];
+    if (e->index < 0) e->index = 0;
+    else if (e->index > 88) e->index = 88;
+    return code | sign;
+}
+
+typedef struct HermesReader {
+    int fd;
+    int terminal;
+    int rc;
+} HermesReader;
+
+static void *hermes_reader_thread(void *arg) {
+    HermesReader *rd = (HermesReader *)arg;
+    rd->rc = hermes_read_stream_response(rd->fd, &rd->terminal);
+    return NULL;
+}
+
+static void hermes_job_release(HermesJob *job) {
+    pthread_mutex_lock(&job->mu);
+    int refs = --job->refs;
+    pthread_mutex_unlock(&job->mu);
+    if (refs <= 0) {
+        pthread_cond_destroy(&job->cv);
+        pthread_mutex_destroy(&job->mu);
+        free(job->pcm);
+        free(job);
+    }
+}
+
+/* Uploads raw PCM to the bridge while the user is still speaking, then
+ * half-closes after an END marker so recognition starts right at release. */
+static void *hermes_upload_thread(void *arg) {
+    HermesJob *job = (HermesJob *)arg;
+    long long t0 = now_ms();
+    char host[64] = "";
+    int port = 18081;
+    int fd = hermes_open_stream_conn(host, sizeof(host), &port);
+    if (fd < 0) {
+        hermes_net_mark_down();
+        pthread_mutex_lock(&job->mu);
+        int suppress = job->cancel || job->too_short;
+        job->net_failed = 1;
+        pthread_cond_broadcast(&job->cv);
+        pthread_mutex_unlock(&job->mu);
+        if (!suppress) hermes_send_errorf("无法连接 Hermes（Tailscale 代理 1055 未就绪）");
+        hermes_job_release(job);
+        return NULL;
+    }
+    long long t_conn = now_ms();
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 240; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    tv.tv_sec = 10; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    fprintf(stderr, "[helper] hermes stream connected %lldms\n", t_conn - t0);
+    fflush(stderr);
+
+    char hdr_req[512];
+    int hn = snprintf(hdr_req, sizeof(hdr_req),
+        "POST /api/v1/ask_audio_pcm_stream HTTP/1.0\r\nHost: %s:%d\r\n"
+        "Content-Type: audio/pcm; rate=16000; channels=1; bits=16\r\n"
+        "X-TR205-Frame: len32be\r\n"
+        "X-TR205-Audio: adpcm4\r\n"
+        "Connection: close\r\n\r\n", host, port);
+    int failed = 0;
+    if (hn <= 0 || hermes_send_all(fd, hdr_req, (size_t)hn) < 0) failed = 1;
+    HermesReader rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.fd = fd;
+    rd.rc = -1;
+    pthread_t rth;
+    int reader_started = 0;
+    if (!failed) {
+        if (pthread_create(&rth, NULL, hermes_reader_thread, &rd) == 0) {
+            reader_started = 1;
+        } else {
+            failed = 1;
+        }
+    }
+    AdpcmEnc aenc;
+    adpcm_enc_init(&aenc);
+    int have_lo_byte = 0;
+    uint8_t lo_byte = 0;
+    int have_nib = 0;
+    uint8_t lo_nib = 0;
+    uint8_t eout[4096];
+    size_t eout_len = 0;
+    size_t sent = 0;        /* raw PCM bytes encoded so far */
+    size_t enc_bytes = 0;   /* encoded ADPCM bytes sent */
+    int abort_client = 0;
+    while (!failed) {
+        pthread_mutex_lock(&job->mu);
+        while (!job->cancel && !job->net_failed && job->len == sent && !job->done) {
+            pthread_cond_wait(&job->cv, &job->mu);
+        }
+        if (job->cancel) {
+            abort_client = 1;
+            pthread_mutex_unlock(&job->mu);
+            break;
+        }
+        if (job->net_failed) {
+            pthread_mutex_unlock(&job->mu);
+            failed = 1;
+            break;
+        }
+        size_t target = job->len;
+        int done = job->done;
+        int too_short = job->too_short;
+        pthread_mutex_unlock(&job->mu);
+        size_t pos = sent;
+        while (pos < target) {
+            uint8_t b = job->pcm[pos++];
+            if (!have_lo_byte) {
+                lo_byte = b;
+                have_lo_byte = 1;
+                continue;
+            }
+            int16_t sample = (int16_t)((uint16_t)lo_byte | ((uint16_t)b << 8));
+            have_lo_byte = 0;
+            int code = adpcm_enc_sample(&aenc, sample);
+            if (!have_nib) {
+                lo_nib = (uint8_t)code;
+                have_nib = 1;
+            } else {
+                eout[eout_len++] = (uint8_t)(lo_nib | ((uint8_t)code << 4));
+                have_nib = 0;
+            }
+            if (eout_len >= 1024) {
+                if (hermes_send_frame(fd, eout, eout_len) < 0) {
+                    failed = 1;
+                    break;
+                }
+                enc_bytes += eout_len;
+                eout_len = 0;
+            }
+        }
+        sent = pos;
+        if (failed) break;
+        if (eout_len > 0) {
+            if (hermes_send_frame(fd, eout, eout_len) < 0) {
+                failed = 1;
+                break;
+            }
+            enc_bytes += eout_len;
+            eout_len = 0;
+        }
+        if (done && sent >= target) {
+            if (too_short) abort_client = 1;
+            break;
+        }
+    }
+    if (failed) {
+        pthread_mutex_lock(&job->mu);
+        int suppress = job->cancel || job->too_short;
+        job->net_failed = 1;
+        pthread_cond_broadcast(&job->cv);
+        pthread_mutex_unlock(&job->mu);
+        if (reader_started) {
+            shutdown(fd, SHUT_RDWR);
+            pthread_join(rth, NULL);
+        }
+        close(fd);
+        fprintf(stderr, "[helper] hermes stream send failed after %zu bytes\n", sent);
+        fflush(stderr);
+        if (!suppress) hermes_send_errorf("向 Hermes 发送音频失败");
+        hermes_job_release(job);
+        return NULL;
+    }
+    if (abort_client) {
+        /* Explicit abort frame lets the bridge drop the cloud ASR session at once. */
+        uint32_t abort_magic = htonl(0xFFFFFFFFu);
+        hermes_send_all(fd, &abort_magic, 4);
+        if (reader_started) {
+            shutdown(fd, SHUT_RDWR);
+            pthread_join(rth, NULL);
+        }
+        close(fd);
+        hermes_job_release(job);
+        return NULL;
+    }
+    if (have_lo_byte) {
+        int code = adpcm_enc_sample(&aenc, (int16_t)((uint16_t)lo_byte));
+        if (!have_nib) {
+            lo_nib = (uint8_t)code;
+            have_nib = 1;
+        } else {
+            eout[eout_len++] = (uint8_t)(lo_nib | ((uint8_t)code << 4));
+            have_nib = 0;
+        }
+        have_lo_byte = 0;
+    }
+    if (have_nib) {
+        eout[eout_len++] = lo_nib;
+        have_nib = 0;
+    }
+    if (eout_len > 0) {
+        if (hermes_send_frame(fd, eout, eout_len) < 0) {
+            if (reader_started) {
+                shutdown(fd, SHUT_RDWR);
+                pthread_join(rth, NULL);
+            }
+            close(fd);
+            hermes_job_release(job);
+            hermes_send_errorf("向 Hermes 发送音频失败");
+            return NULL;
+        }
+        enc_bytes += eout_len;
+        eout_len = 0;
+    }
+    if (hermes_send_frame(fd, NULL, 0) < 0) {
+        if (reader_started) {
+            shutdown(fd, SHUT_RDWR);
+            pthread_join(rth, NULL);
+        }
+        close(fd);
+        hermes_job_release(job);
+        hermes_send_errorf("向 Hermes 发送音频失败");
+        return NULL;
+    }
+    long long flush_ms = g_hermes_release_ms > 0 ? now_ms() - g_hermes_release_ms : -1;
+    fprintf(stderr, "[helper] hermes pcm sent %zu raw/%zu adpcm bytes + end (release->flush=%lldms)\n",
+            sent, enc_bytes, flush_ms);
+    fflush(stderr);
+    /* The reader thread has been forwarding live events while we uploaded;
+     * wait for the terminal event / response close. */
+    if (reader_started) {
+        pthread_join(rth, NULL);
+    }
+    close(fd);
+    int terminal = rd.terminal;
+    int rc = rd.rc;
+    if (!terminal) {
+        pthread_mutex_lock(&job->mu);
+        int suppress = job->cancel || job->too_short;
+        pthread_mutex_unlock(&job->mu);
+        if (!suppress) {
+            if (rc == -7) hermes_send_errorf("Hermes 回复超时或连接中断");
+            else hermes_send_errorf("连接 Hermes 失败（错误码 %d）", rc);
+        }
+    }
+    hermes_job_release(job);
+    return NULL;
+}
+
+static void *hermes_record_thread(void *arg) {
+    (void)arg;
+    long long t0 = now_ms();
+    size_t pcm_cap = 16000u * 2u * (HERMES_MAX_REC_MS / 1000u);
+    pid_t pid = -1;
+    int fd = -1;
+    HermesJob *job = (HermesJob *)calloc(1, sizeof(HermesJob));
+    if (!job) {
+        hermes_send_errorf("内存不足");
+        goto finish_active;
+    }
+    pthread_mutex_init(&job->mu, NULL);
+    pthread_cond_init(&job->cv, NULL);
+    job->refs = 1;
+    job->cap = pcm_cap;
+    job->pcm = (uint8_t *)malloc(pcm_cap);
+    if (!job->pcm) {
+        hermes_send_errorf("内存不足");
+        hermes_job_release(job);
+        goto finish_active;
+    }
+    mixer_capture_mic();
+    if (start_arecord(&pid, &fd) != 0) {
+        hermes_send_errorf("无法启动麦克风");
+        hermes_job_release(job);
+        goto finish_active;
+    }
+    broadcastf("{\"type\":\"hermes_status\",\"state\":\"recording\","
+               "\"message\":\"正在录音...\"}");
+    pthread_mutex_lock(&job->mu);
+    job->refs++;
+    pthread_mutex_unlock(&job->mu);
+    pthread_t uth;
+    if (pthread_create(&uth, NULL, hermes_upload_thread, job) != 0) {
+        pthread_mutex_lock(&job->mu);
+        job->refs--;
+        pthread_mutex_unlock(&job->mu);
+        stop_arecord(&pid, &fd);
+        hermes_send_errorf("启动发送线程失败");
+        hermes_job_release(job);
+        goto finish_active;
+    }
+    pthread_detach(uth);
+    while (!g_stop) {
+        int stop = 0, netfail = 0;
+        pthread_mutex_lock(&g_hermes_mu);
+        stop = g_hermes_stop_req;
+        pthread_mutex_unlock(&g_hermes_mu);
+        pthread_mutex_lock(&job->mu);
+        netfail = job->net_failed;
+        pthread_mutex_unlock(&job->mu);
+        if (stop || netfail || now_ms() - t0 >= HERMES_MAX_REC_MS) break;
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int rc = poll(&pfd, 1, 30);
+        if (rc > 0 && (pfd.revents & POLLIN)) {
+            uint8_t tmp[4096];
+            ssize_t n = read(fd, tmp, sizeof(tmp));
+            if (n > 0) {
+                pthread_mutex_lock(&job->mu);
+                size_t cp = (size_t)n;
+                if (job->len + cp > job->cap) cp = job->cap - job->len;
+                if (cp > 0) {
+                    memcpy(job->pcm + job->len, tmp, cp);
+                    job->len += cp;
+                }
+                pthread_cond_broadcast(&job->cv);
+                pthread_mutex_unlock(&job->mu);
+            } else if (n == 0) {
+                break;
+            } else if (errno != EAGAIN && errno != EINTR) {
+                break;
+            }
+        } else if (rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            break;
+        }
+    }
+    stop_arecord(&pid, &fd);
+    int cancelled = 0;
+    pthread_mutex_lock(&g_hermes_mu);
+    cancelled = g_hermes_cancel_req;
+    pthread_mutex_unlock(&g_hermes_mu);
+    int netfail = 0, too_short = 0;
+    pthread_mutex_lock(&job->mu);
+    netfail = job->net_failed;
+    if (cancelled) {
+        job->cancel = 1;
+    } else if (!netfail) {
+        if (job->len < 16000u * 2u / 4u) { /* < 250 ms */
+            too_short = 1;
+            job->too_short = 1;
+        }
+        job->done = 1;
+    }
+    pthread_cond_broadcast(&job->cv);
+    pthread_mutex_unlock(&job->mu);
+    if (cancelled) {
+        broadcastf("{\"type\":\"hermes_status\",\"state\":\"idle\","
+                   "\"message\":\"\"}");
+    } else if (netfail) {
+        /* uploader already emitted the connection/send error */
+    } else if (too_short) {
+        hermes_send_errorf("录音太短，请按住多说一会儿");
+    } else {
+        broadcastf("{\"type\":\"hermes_status\",\"state\":\"thinking\","
+                   "\"message\":\"识别并发送给 Hermes...\"}");
+    }
+    hermes_job_release(job);
+finish_active:
+    pthread_mutex_lock(&g_hermes_mu);
+    g_hermes_active = 0;
+    g_hermes_stop_req = 0;
+    g_hermes_cancel_req = 0;
+    pthread_mutex_unlock(&g_hermes_mu);
+    return NULL;
+}
+
+static void hermes_record_start(void) {
+    pthread_mutex_lock(&g_hermes_mu);
+    if (g_hermes_active) {
+        pthread_mutex_unlock(&g_hermes_mu);
+        return;
+    }
+    g_hermes_active = 1;
+    g_hermes_stop_req = 0;
+    g_hermes_cancel_req = 0;
+    g_hermes_release_ms = 0;
+    g_hermes_start_ms = now_ms();
+    pthread_mutex_unlock(&g_hermes_mu);
+    pthread_t th;
+    if (pthread_create(&th, NULL, hermes_record_thread, NULL) == 0) {
+        pthread_detach(th);
+    } else {
+        pthread_mutex_lock(&g_hermes_mu);
+        g_hermes_active = 0;
+        pthread_mutex_unlock(&g_hermes_mu);
+        hermes_send_errorf("启动录音线程失败");
+    }
+}
+
+static void hermes_record_stop(void) {
+    pthread_mutex_lock(&g_hermes_mu);
+    if (g_hermes_active) {
+        g_hermes_stop_req = 1;
+        g_hermes_release_ms = now_ms();
+    }
+    pthread_mutex_unlock(&g_hermes_mu);
+}
+
+static void hermes_record_cancel(void) {
+    pthread_mutex_lock(&g_hermes_mu);
+    if (g_hermes_active) {
+        g_hermes_stop_req = 1;
+        g_hermes_cancel_req = 1;
+        g_hermes_release_ms = 0;
+    }
+    pthread_mutex_unlock(&g_hermes_mu);
+}
+
 static void bt_write_rfkill(int v) {
     char b[8];
     snprintf(b, sizeof(b), "%d\n", v);
@@ -1809,6 +3475,9 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
 
     led_set(0);
+    backlight_init();
+    volume_init();
+    hermes_net_wake();
     fprintf(stderr, "[helper] factorytestd starting on 127.0.0.1:%d\n", WS_PORT);
 
     for (size_t i = 0; i < sizeof(KEY_DEVS) / sizeof(KEY_DEVS[0]); i++) {
@@ -1816,6 +3485,11 @@ int main(int argc, char **argv) {
         if (pthread_create(&th, NULL, key_thread, (void *)&KEY_DEVS[i]) == 0) {
             pthread_detach(th);
         }
+    }
+
+    pthread_t lock_wd_th;
+    if (pthread_create(&lock_wd_th, NULL, lock_watchdog_thread, NULL) == 0) {
+        pthread_detach(lock_wd_th);
     }
 
     pthread_t audio_th;
@@ -1827,6 +3501,12 @@ int main(int argc, char **argv) {
         pthread_detach(power_th);
     }
 
+    pthread_t wifi_th;
+    if (pthread_create(&wifi_th, NULL, wifi_monitor_thread, NULL) == 0) {
+        pthread_detach(wifi_th);
+    }
+
+    activity_ping(); /* start unlocked auto-lock countdown */
     ws_server_loop();
 
     g_cam_stop = 1;

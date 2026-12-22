@@ -3,17 +3,21 @@ import QtWebSockets 1.0
 
 Rectangle {
     id: root
-    // Weston transform=270 portrait layout
-    width: 320
-    height: 170
+    // Native EGLFS portrait canvas (170x320). Weston wrapper overrides to 320x170 + rotation 90.
+    width: 170
+    height: 320
     color: "#06070A"
 
-    property int portraitRotation: 90
+    property int portraitRotation: 0
+    Component.onCompleted: console.log("TR205 UI geometry " + width + "x" + height +
+        " rotation=" + portraitRotation)
 
     FontLoader { id: fontSansReg; source: "file:///usr/share/fonts/notosanssc_regular.otf" }
     FontLoader { id: fontSansBold; source: "file:///usr/share/fonts/notosanssc_bold.otf" }
+    FontLoader { id: fontEmojiReg; source: "file:///opt/factorytest/fonts/NotoEmoji.ttf" }
     readonly property string familySans: fontSansReg.status === FontLoader.Ready ? fontSansReg.name : "sans-serif"
     readonly property string familyBold: fontSansBold.status === FontLoader.Ready ? fontSansBold.name : familySans
+    readonly property string familyEmoji: fontEmojiReg.status === FontLoader.Ready ? fontEmojiReg.name : "Noto Emoji"
 
     readonly property color colBg: "#06070A"
     readonly property color colCard: "#11161F"
@@ -35,6 +39,34 @@ Rectangle {
     property bool powerConfirm: false
     property bool poweringOff: false
     property string powerMsg: ""
+    property bool locked: false
+    property string lockTime: ""
+    property string lockDate: ""
+    property int autoSleepSec: 0
+
+    // Hermes voice assistant
+    property bool hermesBusy: false
+    property string hermesState: "idle"
+    property string hermesStatus: ""
+    property string hermesRecognized: ""
+    property string hermesReply: ""
+    property string hermesError: ""
+    property string hermesReasoning: ""
+    property string hermesThinkTail: ""
+    property string hermesThinkStatus: ""
+    property bool hermesNetReady: false
+    property bool hermesNewTurn: false
+    property bool hermesLocked: false
+    property bool hermesHoldLong: false
+    property real hermesThinkX: 0
+    property real hermesGlowTime: 0
+    readonly property bool hermesShowReply: root.hermesError.length === 0 && root.hermesReply.length > 0
+    readonly property bool hermesShowActivity: !root.hermesShowReply &&
+        (root.hermesState === "thinking" || root.hermesState === "streaming")
+    property string hermesToolLog: ""
+    property string hermesReplyPending: ""
+    property int volumeLevel: 50
+    property bool volumeToast: false
 
     // Test states: idle / pending / pass / fail
     property string keysState: "idle"
@@ -128,6 +160,8 @@ Rectangle {
     property real batCurrent: -1
     property bool usbOnline: false
     property bool acOnline: false
+    property bool wifiConnected: false
+    property string wifiIp: ""
 
     function stateOf(which) {
         if (which === "keys") return keysState;
@@ -141,6 +175,7 @@ Rectangle {
         if (which === "wifi") return wifiState;
         if (which === "battery") return batState;
         if (which === "charge") return chgState;
+        if (which === "hermes") return root.hermesState === "idle" ? "idle" : "hermes";
         return "idle";
     }
 
@@ -162,6 +197,7 @@ Rectangle {
         if (st === "pass") return colGreen;
         if (st === "fail") return colRed;
         if (st === "pending") return colAmber;
+        if (st === "hermes") return colCyan;
         return "#596273";
     }
 
@@ -169,6 +205,7 @@ Rectangle {
         if (st === "pass") return colGreenBg;
         if (st === "fail") return colRedBg;
         if (st === "pending") return "#2A2513";
+        if (st === "hermes") return colCyanBg;
         return colCard;
     }
 
@@ -176,11 +213,289 @@ Rectangle {
         if (st === "pass") return "通过";
         if (st === "fail") return "失败";
         if (st === "pending") return "检测中";
+        if (st === "hermes") return "对话";
         return "未测";
     }
 
     function resetPageState(which) {
         setState(which, "idle");
+    }
+
+    function hermesFlushReplyPending() {
+        if (root.hermesReplyPending.length > 0) {
+            root.hermesReply += root.hermesReplyPending;
+            root.hermesReplyPending = "";
+            hermesScrollTimer.restart();
+        }
+    }
+
+    function hermesTail(s, n) {
+        if (!s) return "";
+        var t = String(s).replace(/\s+/g, " ").trim();
+        if (t.length <= n) return t;
+        return "…" + t.substring(t.length - n);
+    }
+
+    function hermesFinishBusy() {
+        root.hermesBusy = false;
+        root.hermesLocked = false;
+        root.hermesHoldLong = false;
+        root.hermesRecognized = "";
+        root.hermesStatus = "";
+        if (ws.status === WebSocket.Open) root.syncLockEnable(root.page);
+    }
+
+    function hermesClearOutput() {
+        root.hermesRecognized = "";
+        root.hermesReply = "";
+        root.hermesError = "";
+        root.hermesReasoning = "";
+        root.hermesThinkTail = "";
+        root.hermesThinkStatus = "";
+        root.hermesToolLog = "";
+        root.hermesReplyPending = "";
+        hermesReplyFlushTimer.stop();
+        root.hermesThinkX = 0;
+        root.hermesLocked = false;
+        root.hermesHoldLong = false;
+    }
+
+    function hermesStartHold() {
+        if (root.hermesBusy) return;
+        if (root.hermesState === "thinking" || root.hermesState === "streaming" || root.hermesState === "recording") return;
+        if (!root.hermesNetReady) {
+            root.hermesStatus = "网络准备中，请稍候...";
+            return;
+        }
+        root.hermesNewTurn = true;
+        root.hermesClearOutput();
+        root.hermesBusy = true;
+        root.hermesState = "recording";
+        root.hermesStatus = "正在录音...";
+        hermesBodyFlick.contentY = 0;
+        root.wsSend({"type": "lock_enable", "enabled": 0});
+        root.wsSend({"type": "hermes_record_start"});
+    }
+
+    function hermesStopRecording() {
+        if (root.hermesState !== "recording") return;
+        root.hermesLocked = false;
+        root.hermesHoldLong = false;
+        root.hermesState = "thinking";
+        root.hermesStatus = "正在识别并发送给 Jarvis...";
+        root.wsSend({"type": "hermes_record_stop"});
+    }
+
+    function hermesCancelRecording() {
+        if (root.hermesState !== "recording") return;
+        root.wsSend({"type": "hermes_record_cancel"});
+        root.hermesBusy = false;
+        root.hermesLocked = false;
+        root.hermesHoldLong = false;
+        root.hermesStatus = "";
+        root.hermesNewTurn = false;
+        root.hermesState = root.hermesReply.length > 0 ? "done" : (root.hermesError.length > 0 ? "error" : "idle");
+        if (ws.status === WebSocket.Open) root.syncLockEnable(root.page);
+    }
+
+    function hermesEscHtml(t) {
+        var e = String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        var re = /((?:[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u21AA\u231A-\u231B\u2328\u23CF\u23E9-\u23F3\u23F8-\u23FA\u24C2\u25AA-\u25AB\u25B6\u25C0\u25FB-\u25FE\u2600-\u27BF\u2934-\u2935\u2B05-\u2B55\u3030\u303D\u3297\u3299\uFE0F\u200D]|[\uD800-\uDBFF][\uDC00-\uDFFF])(?:[ \uFE0F\u200D]*(?:[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u21AA\u231A-\u231B\u2328\u23CF\u23E9-\u23F3\u23F8-\u23FA\u24C2\u25AA-\u25AB\u25B6\u25C0\u25FB-\u25FE\u2600-\u27BF\u2934-\u2935\u2B05-\u2B55\u3030\u303D\u3297\u3299\uFE0F\u200D]|[\uD800-\uDBFF][\uDC00-\uDFFF]))*[\uFE0F\u200D]*)/g;
+        return e.replace(re, '<font face="' + root.familyEmoji + '">$1</font>');
+    }
+
+    function hermesEscLines(t) {
+        return hermesEscHtml(t).replace(/\r?\n/g, "<br>");
+    }
+
+    function hermesThinkingRich() {
+        var out = "";
+        if (root.hermesRecognized.length > 0) {
+            out += '<font color="#DCE7F7">' + hermesEscLines(root.hermesRecognized) + '</font>';
+        }
+        var act = "";
+        if (root.hermesThinkStatus.length > 0) {
+            act += '<font color="#F5B841">' + hermesEscLines(root.hermesThinkStatus) + '</font>';
+        }
+        if (root.hermesToolLog.length > 0) {
+            if (act.length > 0) act += "<br>";
+            act += '<font color="#8FD8FF">' + hermesEscLines(root.hermesToolLog) + '</font>';
+        } else if (root.hermesThinkTail.length > 0) {
+            if (act.length > 0) act += "<br>";
+            act += '<font color="#F5B841">' + hermesEscLines(root.hermesThinkTail) + '</font>';
+        }
+        if (root.hermesReasoning.length > 0) {
+            var rtail = root.hermesTail(root.hermesReasoning, 220);
+            if (rtail.length > 0) {
+                if (act.length > 0) act += "<br>";
+                act += '<font color="#7E8A9E">' + hermesEscLines(rtail) + '</font>';
+            }
+        }
+        if (act.length > 0) {
+            if (out.length > 0) out += "<br><br>";
+            out += act;
+        }
+        return out;
+    }
+
+    function hermesMdInline(t) {
+        var parts = String(t).split("`");
+        var out = "";
+        for (var i = 0; i < parts.length; i++) {
+            if (i % 2 === 0) {
+                var x = hermesEscHtml(parts[i]);
+                x = x.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<font color="#6CC8FF"><u>$1</u></font>');
+                x = x.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+                x = x.replace(/__([^_]+)__/g, "<b>$1</b>");
+                x = x.replace(/~~([^~]+)~~/g, "<s>$1</s>");
+                x = x.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>");
+                x = x.replace(/(^|[^_])_([^_\n]+)_/g, "$1<i>$2</i>");
+                out += x;
+            } else {
+                out += '<font face="monospace" color="#8FD8FF">' + hermesEscHtml(parts[i]) + '</font>';
+            }
+        }
+        return out;
+    }
+
+    function hermesMdTableCells(line) {
+        var t = String(line).replace(/^\s+/, "").replace(/\s+$/, "");
+        if (t.charAt(0) === "|") t = t.substring(1);
+        if (t.length > 0 && t.charAt(t.length - 1) === "|") t = t.substring(0, t.length - 1);
+        var raw = t.split("|");
+        var cells = [];
+        for (var i = 0; i < raw.length; i++) {
+            cells.push(raw[i].replace(/^\s+/, "").replace(/\s+$/, ""));
+        }
+        return cells;
+    }
+
+    function hermesMdTableSep(line) {
+        var t = String(line).replace(/^\s+/, "").replace(/\s+$/, "");
+        if (t.indexOf("-") < 0) return false;
+        if (t.charAt(0) === "|") t = t.substring(1);
+        if (t.length > 0 && t.charAt(t.length - 1) === "|") t = t.substring(0, t.length - 1);
+        var parts = t.split("|");
+        if (parts.length < 1) return false;
+        for (var i = 0; i < parts.length; i++) {
+            if (!/^\s*:?-{2,}:?\s*$/.test(parts[i])) return false;
+        }
+        return true;
+    }
+
+    function hermesMdToRich(md) {
+        if (!md) return "";
+        var lines = String(md).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+        var out = [];
+        var inCode = false;
+        var codeBuf = [];
+        function flushCode(closed) {
+            if (codeBuf.length === 0) return;
+            var h = "";
+            for (var j = 0; j < codeBuf.length; j++) {
+                var cl = hermesEscHtml(codeBuf[j]).replace(/ /g, "&nbsp;");
+                h += (j > 0 ? "<br>" : "") + cl;
+            }
+            out.push('<font face="monospace" color="#9AD8FF">' + h + '</font>');
+            codeBuf = [];
+        }
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i];
+            if (/^\s*```/.test(line)) {
+                if (!inCode) {
+                    inCode = true;
+                    codeBuf = [];
+                } else {
+                    flushCode(true);
+                    inCode = false;
+                }
+                continue;
+            }
+            if (inCode) {
+                codeBuf.push(line);
+                continue;
+            }
+            if (/^\s*$/.test(line)) {
+                out.push("");
+                continue;
+            }
+            if (line.indexOf("|") >= 0 && i + 1 < lines.length && hermesMdTableSep(lines[i + 1])) {
+                var head = hermesMdTableCells(line);
+                var tcols = head.length;
+                var hline = "";
+                for (var tc = 0; tc < tcols; tc++) {
+                    if (tc > 0) hline += '<font color="#3A4658"> │ </font>';
+                    hline += '<font color="#8FD8FF"><b>' + hermesMdInline(head[tc]) + "</b></font>";
+                }
+                out.push(hline);
+                out.push('<font color="#3A4658">──────────</font>');
+                var ri = i + 2;
+                while (ri < lines.length && lines[ri].indexOf("|") >= 0 && !/^\s*$/.test(lines[ri])) {
+                    var rc = hermesMdTableCells(lines[ri]);
+                    var rline = "";
+                    var ncol = Math.max(tcols, rc.length);
+                    for (var ci = 0; ci < ncol; ci++) {
+                        if (ci > 0) rline += '<font color="#3A4658"> │ </font>';
+                        rline += hermesMdInline(ci < rc.length ? rc[ci] : "");
+                    }
+                    out.push(rline);
+                    ri++;
+                }
+                i = ri - 1;
+                continue;
+            }
+            var hm = line.match(/^\s*#{1,6}\s+(.*)$/);
+            if (hm) {
+                out.push('<font color="#8FD8FF"><b>' + hermesMdInline(hm[1]) + "</b></font>");
+                continue;
+            }
+            if (/^\s*([-*_]\s*){3,}$/.test(line)) {
+                out.push('<font color="#3A4658">──────────</font>');
+                continue;
+            }
+            var bq = line.match(/^\s*>\s?(.*)$/);
+            if (bq) {
+                out.push('<font color="#9AAEC8">▎' + hermesMdInline(bq[1]) + "</font>");
+                continue;
+            }
+            var ul = line.match(/^(\s*)[-*+]\s+(.*)$/);
+            if (ul) {
+                var ind = "";
+                for (var k = 0; k < Math.floor(ul[1].length / 2); k++) ind += "&nbsp;&nbsp;";
+                out.push(ind + "• " + hermesMdInline(ul[2]));
+                continue;
+            }
+            var ol = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
+            if (ol) {
+                var ind2 = "";
+                for (var k2 = 0; k2 < Math.floor(ol[1].length / 2); k2++) ind2 += "&nbsp;&nbsp;";
+                out.push(ind2 + ol[2] + ". " + hermesMdInline(ol[3]));
+                continue;
+            }
+            out.push(hermesMdInline(line));
+        }
+        if (inCode) flushCode(false);
+        return out.join("<br>");
+    }
+
+    function hermesThinkLine() {
+        if (!root.hermesNetReady && root.hermesState !== "recording" &&
+            root.hermesState !== "thinking" && root.hermesState !== "streaming")
+            return "网络准备中，请稍候...";
+        if (root.hermesState === "recording") {
+            if (hermesHoldTouch.dragCancel) return "松开取消发送";
+            if (root.hermesLocked) return "录音已锁定 · 点击发送 · 上划取消";
+            if (root.hermesHoldLong) return "正在录音 · 松开发送 / 下划锁定 / 上划取消";
+            return "正在录音... 松开发送 · 上划取消";
+        }
+        if (root.hermesState === "thinking" || root.hermesState === "streaming") {
+            var t = root.hermesThinkTail.length > 0 ? root.hermesThinkTail : root.hermesThinkStatus;
+            if (t.length > 0) return t;
+            return root.hermesState === "streaming" ? "正在回复..." : "正在思考...";
+        }
+        if (root.hermesState === "error") return root.hermesError.length > 0 ? root.hermesError : "出错了";
+        if (root.hermesState === "done") return "完成 · 按住说话";
+        return "按住说话，松开发送 · 下划锁定 · 上划取消";
     }
 
     function wsSend(obj) {
@@ -189,13 +504,75 @@ Rectangle {
         }
     }
 
+    function pad2(n) {
+        return n < 10 ? ("0" + n) : ("" + n);
+    }
+
+    function updateClock() {
+        var d = new Date();
+        root.lockTime = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+        var wd = ["日", "一", "二", "三", "四", "五", "六"][d.getDay()];
+        root.lockDate = (d.getMonth() + 1) + "月" + d.getDate() + "日 星期" + wd;
+    }
+
+    function syncLockEnable(p) {
+        wsSend({"type": "lock_enable", "enabled": (p === "keys" || root.hermesBusy) ? 0 : 1});
+    }
+
+    function setLocked(v, autoMs) {
+        v = !!v;
+        var was = root.locked;
+        if (was !== v) {
+            root.locked = v;
+            console.log("TR205 locked=" + v);
+        }
+        if (!v) {
+            root.autoSleepSec = 0;
+            lockCountdown.stop();
+            return;
+        }
+        if (!was) {
+            root.powerConfirm = false;
+            root.powerMsg = "";
+            if (root.page === "camera" || root.page === "mic") root.openPage("home");
+            root.updateClock();
+        }
+        var ms = Number(autoMs !== undefined ? autoMs : 0);
+        if (ms > 0) {
+            root.autoSleepSec = Math.ceil(ms / 1000);
+            lockCountdown.restart();
+        } else {
+            root.autoSleepSec = 0;
+            lockCountdown.stop();
+        }
+    }
+
     function openPage(p) {
         if (root.page === "camera" && p !== "camera") wsSend({"type": "camera_stop"});
         if (root.page === "mic" && p !== "mic") wsSend({"type": "mic_stop"});
+        if (root.page === "hermes" && p !== "hermes" && root.hermesState === "recording") {
+            wsSend({"type": "hermes_record_stop"});
+            root.hermesLocked = false;
+            root.hermesHoldLong = false;
+            root.hermesState = "thinking";
+            root.hermesStatus = "正在识别并发送给 Hermes...";
+        }
         if (root.page === "led" && p !== "led" && root.ledBrightness > 0) {
             wsSend({"type": "led", "brightness": 0});
         }
         root.page = p;
+        if (p === "hermes") {
+            if (root.hermesState === "error" && !root.hermesBusy &&
+                (root.hermesError.indexOf("网络") >= 0 ||
+                 root.hermesError.indexOf("超时") >= 0 ||
+                 root.hermesError.indexOf("连接") >= 0)) {
+                root.hermesError = "";
+                root.hermesState = root.hermesReply.length > 0 ? "done" : "idle";
+                root.hermesStatus = "";
+            }
+            wsSend({"type": "hermes_net_check"});
+        }
+        root.syncLockEnable(p);
 
         if (p === "camera") {
             root.camState = "pending";
@@ -279,6 +656,47 @@ Rectangle {
         if (msg.type === "hello" || msg.type === "status") {
             root.adbOn = !!msg.adb;
             if (msg.led !== undefined) root.ledBrightness = Number(msg.led);
+            if (msg.locked !== undefined) root.setLocked(!!msg.locked, msg.auto_sleep_ms);
+            if (msg.wifi !== undefined) {
+                root.wifiConnected = !!msg.wifi;
+                root.wifiIp = (msg.wifi_ip !== undefined) ? String(msg.wifi_ip) : "";
+            }
+            if (msg.volume !== undefined) root.volumeLevel = Number(msg.volume);
+            if (msg.hermes_net !== undefined) root.hermesNetReady = Number(msg.hermes_net) === 1;
+            return;
+        }
+
+        if (msg.type === "hermes_net") {
+            var hnrWas = root.hermesNetReady;
+            root.hermesNetReady = Number(msg.ready) === 1;
+            if (!root.hermesNetReady && root.hermesState === "idle")
+                root.hermesStatus = "网络准备中...";
+            if (root.hermesNetReady && !hnrWas && root.hermesState === "error" && !root.hermesBusy &&
+                (root.hermesError.indexOf("网络") >= 0 ||
+                 root.hermesError.indexOf("超时") >= 0 ||
+                 root.hermesError.indexOf("连接") >= 0)) {
+                root.hermesError = "";
+                root.hermesState = root.hermesReply.length > 0 ? "done" : "idle";
+                root.hermesStatus = "";
+            }
+            return;
+        }
+
+        if (msg.type === "volume") {
+            root.volumeLevel = Number(msg.volume !== undefined ? msg.volume : 50);
+            root.volumeToast = true;
+            volumeToastTimer.restart();
+            return;
+        }
+
+        if (msg.type === "wifi_link") {
+            root.wifiConnected = !!msg.connected;
+            root.wifiIp = (msg.ip !== undefined) ? String(msg.ip) : "";
+            return;
+        }
+
+        if (msg.type === "lock_state") {
+            root.setLocked(!!msg.locked, msg.auto_sleep_ms);
             return;
         }
 
@@ -430,6 +848,184 @@ Rectangle {
             return;
         }
 
+        if (msg.type === "hermes_event") {
+            var hev = {};
+            try {
+                hev = JSON.parse(String(msg.raw !== undefined ? msg.raw : "{}"));
+            } catch (e) {
+                return;
+            }
+            if (!hev || !hev.event) return;
+            if ((hev.event === "recognized" || hev.event === "question") && root.hermesNewTurn) {
+                root.hermesNewTurn = false;
+                root.hermesClearOutput();
+            }
+            if (hev.event === "partial") {
+                var hl = (hev.text !== undefined && hev.text !== null) ? String(hev.text) : "";
+                if (hl.length > 0) {
+                    root.hermesRecognized = hl;
+                    hermesScrollTimer.restart();
+                    console.log("TR205 hermes partial len=" + hl.length + " state=" + root.hermesState);
+                }
+            } else if (hev.event === "recognized") {
+                root.hermesLocked = false;
+                root.hermesHoldLong = false;
+                root.hermesRecognized = (hev.text !== undefined && hev.text !== null) ? String(hev.text) : "";
+                root.hermesState = "thinking";
+                root.hermesStatus = "Jarvis 思考中...";
+                hermesBodyFlick.contentY = 0;
+            } else if (hev.event === "question") {
+                root.hermesLocked = false;
+                root.hermesHoldLong = false;
+                if (hev.text !== undefined && String(hev.text).length > 0) {
+                    root.hermesRecognized = String(hev.text);
+                }
+                root.hermesState = "thinking";
+                root.hermesStatus = "Jarvis 思考中...";
+                hermesBodyFlick.contentY = 0;
+            } else if (hev.event === "thinking") {
+                var ht = (hev.text !== undefined && hev.text !== null) ? String(hev.text).trim() : "";
+                if (ht.length > 0) {
+                    root.hermesThinkStatus = ht;
+                    if (root.hermesReasoning.length === 0) {
+                        root.hermesThinkTail = ht;
+                    }
+                    hermesScrollTimer.restart();
+                }
+            } else if (hev.event === "reasoning") {
+                var hd = (hev.delta !== undefined && hev.delta !== null) ? String(hev.delta) : "";
+                if (hd.length > 0) {
+                    root.hermesReasoning += hd;
+                    root.hermesThinkTail = root.hermesTail(root.hermesReasoning, 60);
+                    root.hermesState = "thinking";
+                    hermesScrollTimer.restart();
+                }
+            } else if (hev.event === "tool") {
+                var tname = String(hev.name || "工具");
+                var tctx = String(hev.context || "");
+                var tline = "";
+                if (hev.phase === "start") {
+                    tline = "• 工具 " + tname + (tctx.length > 0 ? "：" + tctx : "");
+                } else if (hev.phase === "complete") {
+                    if (hev.is_error) {
+                        tline = "• 工具 " + tname + " 出错";
+                    } else {
+                        tline = "• 工具 " + tname + " 完成" + (tctx.length > 0 ? "：" + tctx : "");
+                    }
+                }
+                if (tline.length > 0) {
+                    var tl = root.hermesToolLog.length > 0
+                             ? (root.hermesToolLog + "\n" + tline) : tline;
+                    if (tl.length > 700) tl = "…" + tl.substring(tl.length - 700);
+                    root.hermesToolLog = tl;
+                    root.hermesThinkTail = tline;
+                    hermesScrollTimer.restart();
+                }
+            } else if (hev.event === "reply_delta") {
+                var rd = (hev.delta !== undefined && hev.delta !== null) ? String(hev.delta) : "";
+                if (rd.length > 0) {
+                    root.hermesReplyPending += rd;
+                    root.hermesState = "streaming";
+                    root.hermesStatus = "Jarvis 回复中...";
+                    if (!hermesReplyFlushTimer.running)
+                        hermesReplyFlushTimer.start();
+                }
+            } else if (hev.event === "done") {
+                hermesReplyFlushTimer.stop();
+                if (hev.ok === false) {
+                    root.hermesError = (hev.message !== undefined) ? String(hev.message) : "Jarvis 出错";
+                    root.hermesState = "error";
+                    console.log("TR205 hermes_event error=" + root.hermesError);
+                } else {
+                    if (hev.reply !== undefined && hev.reply !== null && String(hev.reply).length > 0) {
+                        root.hermesReply = String(hev.reply);
+                        root.hermesReplyPending = "";
+                    } else {
+                        root.hermesFlushReplyPending();
+                    }
+                    root.hermesError = "";
+                    root.hermesState = "done";
+                    console.log("TR205 hermes_stream done recognized=" + root.hermesRecognized.length +
+                                " reply=" + root.hermesReply.length + " reasoning=" + root.hermesReasoning.length);
+                }
+                hermesScrollTimer.restart();
+                root.hermesFinishBusy();
+            } else if (hev.event === "error") {
+                if (root.hermesNewTurn) {
+                    root.hermesNewTurn = false;
+                    root.hermesClearOutput();
+                }
+                hermesReplyFlushTimer.stop();
+                root.hermesReplyPending = "";
+                root.hermesError = (hev.message !== undefined) ? String(hev.message) : "Jarvis 出错";
+                root.hermesState = "error";
+                console.log("TR205 hermes_stream error=" + root.hermesError);
+                root.hermesFinishBusy();
+            }
+            return;
+        }
+
+        if (msg.type === "hermes_status") {
+            root.hermesStatus = (msg.message !== undefined) ? String(msg.message) : "";
+            if (msg.state === "recording") {
+                root.hermesState = "recording";
+                root.hermesBusy = true;
+            } else if (msg.state === "thinking") {
+                root.hermesState = "thinking";
+                root.hermesBusy = true;
+            } else if (msg.state === "idle") {
+                root.hermesBusy = false;
+                root.hermesStatus = "";
+                root.hermesNewTurn = false;
+                root.hermesState = root.hermesReply.length > 0 ? "done" : "idle";
+                if (ws.status === WebSocket.Open) root.syncLockEnable(root.page);
+            }
+            return;
+        }
+
+        if (msg.type === "hermes_result") {
+            hermesReplyFlushTimer.stop();
+            root.hermesReplyPending = "";
+            root.hermesBusy = false;
+            root.hermesStatus = "";
+            try {
+                var hres = JSON.parse(String(msg.raw !== undefined ? msg.raw : "{}"));
+                if (hres && hres.ok) {
+                    root.hermesRecognized = (hres.recognized !== undefined && hres.recognized !== null) ? String(hres.recognized) : "";
+                    root.hermesReply = (hres.reply !== undefined && hres.reply !== null) ? String(hres.reply) : "";
+                    root.hermesError = "";
+                    root.hermesState = "done";
+                    console.log("TR205 hermes_result ok recognized=" + root.hermesRecognized.length +
+                                " reply=" + root.hermesReply.length);
+                } else {
+                    root.hermesError = (hres && hres.error) ? String(hres.error) : "Hermes 返回错误";
+                    root.hermesState = "error";
+                    console.log("TR205 hermes_result error=" + root.hermesError);
+                }
+            } catch (e) {
+                root.hermesError = "解析 Hermes 回复失败";
+                root.hermesState = "error";
+            }
+            if (ws.status === WebSocket.Open) root.syncLockEnable(root.page);
+            return;
+        }
+
+        if (msg.type === "hermes_error") {
+            if (root.hermesNewTurn) {
+                root.hermesNewTurn = false;
+                root.hermesClearOutput();
+            }
+            root.hermesBusy = false;
+            root.hermesLocked = false;
+            root.hermesHoldLong = false;
+            root.hermesStatus = "";
+            root.hermesError = (msg.message !== undefined) ? String(msg.message) : "调用 Hermes 失败";
+            root.hermesState = "error";
+            console.log("TR205 hermes_error=" + root.hermesError);
+            if (ws.status === WebSocket.Open) root.syncLockEnable(root.page);
+            return;
+        }
+
         if (msg.type === "power_status") {
             root.batCapacity = Number(msg.capacity !== undefined ? msg.capacity : -1);
             root.batStatus = (msg.status !== undefined) ? String(msg.status) : "";
@@ -462,6 +1058,13 @@ Rectangle {
         }
     }
 
+    Timer {
+        id: volumeToastTimer
+        interval: 1300
+        repeat: false
+        onTriggered: root.volumeToast = false
+    }
+
     // ========================================================================
     // WebSocket to factorytestd (127.0.0.1:18770)
     // ========================================================================
@@ -474,6 +1077,7 @@ Rectangle {
             root.wsConnected = (ws.status === WebSocket.Open);
             if (root.wsConnected) {
                 root.wsSend({"type": "get_status"});
+                root.syncLockEnable(root.page);
                 if (root.page === "camera") root.wsSend({"type": "camera_start"});
                 if (root.page === "mic") root.wsSend({"type": "mic_start"});
                 if (root.page === "bt") root.wsSend({"type": "bt_start"});
@@ -503,6 +1107,25 @@ Rectangle {
         }
     }
 
+    Timer {
+        interval: 1000
+        running: root.locked
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: root.updateClock()
+    }
+
+    Timer {
+        id: lockCountdown
+        interval: 1000
+        repeat: true
+        running: false
+        onTriggered: {
+            if (root.autoSleepSec > 0) root.autoSleepSec -= 1;
+            if (root.autoSleepSec <= 0) lockCountdown.stop();
+        }
+    }
+
     ListModel { id: touchTrail }
 
     // ========================================================================
@@ -522,6 +1145,7 @@ Rectangle {
         // ------------------------------------------------------------------
         Rectangle {
             id: topBar
+            visible: root.page !== "hermes"
             x: 0; y: 0
             width: 170; height: 40
             color: "#090B10"
@@ -578,6 +1202,7 @@ Rectangle {
                     if (root.page === "wifi") return "WiFi 测试";
                     if (root.page === "battery") return "电池电量";
                     if (root.page === "charge") return "充电状态";
+                    if (root.page === "hermes") return "Hermes 助手";
                     return "";
                 }
             }
@@ -621,6 +1246,7 @@ Rectangle {
                 ListElement { key: "wifi"; title: "WiFi"; sub: "扫描 AP" }
                 ListElement { key: "battery"; title: "电池电量"; sub: "百分比" }
                 ListElement { key: "charge"; title: "充电状态"; sub: "USB/AC" }
+                ListElement { key: "hermes"; title: "Hermes"; sub: "语音对话" }
             }
 
             GridView {
@@ -1784,5 +2410,516 @@ Rectangle {
             }
         }
     }
+
+
+        // ------------------------------------------------------------------
+        // Hermes voice assistant page (full-screen reply area + 1-line marquee)
+        // ------------------------------------------------------------------
+        Item {
+            id: hermesPage
+            visible: root.page === "hermes"
+            x: 0; y: 0
+            width: 170; height: 320
+
+            // Hermes page is laid out in 320x170 landscape and rotated -90°
+            // inside the native 170x320 framebuffer; hold the pen sideways.
+            Item {
+                id: hermesLandscape
+                width: 320; height: 170
+                anchors.centerIn: parent
+                rotation: -90
+
+            Rectangle {
+                anchors.fill: parent
+                color: "#070A10"
+            }
+
+            Rectangle {
+                id: hermesFullBorder
+                anchors.fill: parent
+                color: "transparent"
+                border.width: 2
+                border.color: {
+                    if (root.hermesState === "recording" || root.hermesState === "thinking") return "transparent";
+                    if (root.hermesState === "streaming") return root.colCyan;
+                    if (root.hermesState === "error") return root.colRed;
+                    return "#101622";
+                }
+                z: 15
+            }
+
+            // Apple Intelligence style glowing border while recording / thinking.
+            ShaderEffect {
+                id: hermesGlow
+                anchors.fill: parent
+                visible: root.page === "hermes" &&
+                         (root.hermesState === "recording" || root.hermesState === "thinking")
+                z: 20
+                blending: true
+                property real phase: root.hermesGlowTime
+                property real screenW: width
+                property real screenH: height
+                fragmentShader: [
+                    "precision highp float;",
+                    "varying highp vec2 qt_TexCoord0;",
+                    "uniform lowp float qt_Opacity;",
+                    "uniform highp float phase;",
+                    "uniform highp float screenW;",
+                    "uniform highp float screenH;",
+                    "vec3 palette(float t) {",
+                    "    t = fract(t) * 5.0;",
+                    "    float f = fract(t);",
+                    "    f = f * f * (3.0 - 2.0 * f);",
+                    "    vec3 c0 = vec3(0.08, 0.60, 1.00);",
+                    "    vec3 c1 = vec3(0.42, 0.36, 1.00);",
+                    "    vec3 c2 = vec3(0.92, 0.30, 0.78);",
+                    "    vec3 c3 = vec3(1.00, 0.54, 0.22);",
+                    "    vec3 c4 = vec3(0.16, 0.78, 0.88);",
+                    "    vec3 a = c0;",
+                    "    vec3 b = c1;",
+                    "    if (t >= 1.0) { a = c1; b = c2; }",
+                    "    if (t >= 2.0) { a = c2; b = c3; }",
+                    "    if (t >= 3.0) { a = c3; b = c4; }",
+                    "    if (t >= 4.0) { a = c4; b = c0; }",
+                    "    return mix(a, b, f);",
+                    "}",
+                    "void main() {",
+                    "    vec2 uv = qt_TexCoord0;",
+                    "    vec2 px = uv * vec2(screenW, screenH);",
+                    "    float dist = min(min(px.x, screenW - px.x), min(px.y, screenH - px.y));",
+                    "    vec2 q = (px - vec2(screenW, screenH) * 0.5) / vec2(screenW, screenH);",
+                    "    float ang = atan(q.y, q.x) / 6.2831853;",
+                    "    float wob1 = 0.06 * sin(px.y * 0.035 + phase * 1.4);",
+                    "    float wob2 = 0.05 * sin(px.x * 0.045 + phase * 1.1);",
+                    "    vec3 col1 = palette(ang + phase * 0.27 + wob1);",
+                    "    vec3 col2 = palette(ang + 0.32 + phase * 0.19 + wob2);",
+                    "    vec3 col = mix(col1, col2, 0.30);",
+                    "    float wave1 = 0.5 + 0.5 * sin(ang * 18.85 + phase * 2.4 + px.y * 0.015);",
+                    "    float wave2 = 0.5 + 0.5 * sin(ang * 12.57 + phase * 1.8 + 1.5);",
+                    "    float sheen = pow(0.5 + 0.5 * sin(ang * 12.566 + phase * 3.0), 4.0);",
+                    "    float energy = 0.72 + 0.11 * wave1 + 0.07 * wave2 + 0.28 * sheen;",
+                    "    float breathe = 0.92 + 0.08 * sin(phase * 1.5);",
+                    "    float rim = exp(-dist / 5.5);",
+                    "    float halo = exp(-dist / 14.0) * 0.42;",
+                    "    float bloom = exp(-dist / 30.0) * 0.09;",
+                    "    float alpha = clamp((rim * 0.82 + halo) * energy * breathe + bloom * breathe, 0.0, 1.0);",
+                    "    float line = exp(-dist / 1.8) * 0.18;",
+                    "    col += vec3(0.45, 0.50, 0.60) * sheen * 0.12;",
+                    "    col += vec3(0.65, 0.75, 0.90) * line * energy;",
+                    "    float a = alpha * qt_Opacity;",
+                    "    gl_FragColor = vec4(col * a, a);",
+                    "}"
+                ].join("\n")
+            }
+
+            Timer {
+                id: hermesGlowTimer
+                interval: 33
+                repeat: true
+                running: root.page === "hermes" &&
+                         (root.hermesState === "recording" || root.hermesState === "thinking")
+                onTriggered: {
+                    root.hermesGlowTime += (root.hermesState === "recording") ? 0.055 : 0.035;
+                }
+            }
+
+            Timer {
+                id: hermesReplyFlushTimer
+                interval: 150
+                repeat: false
+                onTriggered: root.hermesFlushReplyPending()
+            }
+
+            Timer {
+                id: hermesScrollTimer
+                interval: 40
+                repeat: false
+                onTriggered: {
+                    var m = Math.max(0, hermesBodyFlick.contentHeight - hermesBodyFlick.height);
+                    hermesBodyFlick.contentY = m;
+                }
+            }
+
+            Timer {
+                id: hermesHoldTimer
+                interval: 300
+                repeat: false
+                onTriggered: {
+                    if (hermesHoldTouch.holdPressed && !root.hermesBusy &&
+                        root.hermesNetReady &&
+                        root.hermesState !== "thinking" && root.hermesState !== "streaming" &&
+                        root.hermesState !== "recording") {
+                        root.hermesStartHold();
+                    }
+                }
+            }
+
+            Timer {
+                id: hermesLockHintTimer
+                interval: 1000
+                repeat: false
+                onTriggered: {
+                    if (root.hermesState === "recording" && !root.hermesLocked)
+                        root.hermesHoldLong = true;
+                }
+            }
+
+            // Full-screen reply area, also the hold-to-talk surface.
+            Flickable {
+                id: hermesBodyFlick
+                x: 9; y: 8
+                width: 302
+                height: 156
+                contentWidth: width
+                contentHeight: hermesBodyText.height + 10
+                clip: true
+                interactive: root.hermesState !== "recording"
+                flickableDirection: Flickable.VerticalFlick
+                boundsBehavior: Flickable.StopAtBounds
+                onContentHeightChanged: {
+                    if (root.page === "hermes" &&
+                        (root.hermesShowReply || root.hermesShowActivity)) {
+                        contentY = Math.max(0, contentHeight - height);
+                    }
+                }
+
+                Text {
+                    id: hermesBodyText
+                    x: 1; y: 1
+                    width: 300
+                    textFormat: (root.hermesShowReply || root.hermesShowActivity)
+                                ? Text.RichText : Text.PlainText
+                    text: {
+                        if (root.hermesError.length > 0) return root.hermesError;
+                        if (root.hermesReply.length > 0) return root.hermesMdToRich(root.hermesReply);
+                        if (root.hermesShowActivity) {
+                            var hact = root.hermesThinkingRich();
+                            if (hact.length > 0) return hact;
+                            return root.hermesState === "streaming" ? "Jarvis 正在回复..." : "正在识别...";
+                        }
+                        if (root.hermesRecognized.length > 0) return root.hermesRecognized;
+                        if (root.hermesState === "recording") {
+                            if (hermesHoldTouch.dragCancel) return "松开取消发送";
+                            if (root.hermesLocked) return "录音已锁定\n点击发送 · 上划取消";
+                            if (root.hermesHoldLong) return "正在录音...\n松开发送，下划松手锁定\n上划取消";
+                            return "正在录音...\n松开发送 · 上划取消";
+                        }
+                        if (root.hermesState === "thinking") return "正在识别...";
+                        if (root.hermesState === "streaming") return "Jarvis 正在回复...";
+                        if (!root.hermesNetReady) return "网络准备中，请稍候...";
+                        return "按住屏幕说话，松开发送\n按住超过 1 秒后下划松手可锁定录音\n锁定后点击屏幕发送";
+                    }
+                    color: {
+                        if (root.hermesError.length > 0) return root.colRed;
+                        if (root.hermesReply.length > 0) return root.colText;
+                        if (root.hermesShowActivity) return "#DCE7F7";
+                        if (root.hermesRecognized.length > 0) return "#C9D6E8";
+                        if (root.hermesState === "recording") return root.hermesLocked ? root.colRed : "#E8A0A6";
+                        return root.colMuted;
+                    }
+                    font.family: root.familySans
+                    font.pixelSize: 11
+                    lineHeight: 1.25
+                    wrapMode: Text.WordWrap
+                }
+
+                MouseArea {
+                    id: hermesHoldTouch
+                    x: 0; y: 0
+                    width: hermesBodyFlick.width
+                    height: Math.max(hermesBodyFlick.height, hermesBodyText.height + 10)
+                    property bool holdPressed: false
+                    property bool lockedTap: false
+                    property bool dragCancel: false
+                    property real pressY: 0
+                    property real pressX: 0
+                    property real pressMs: 0
+                    onPressed: {
+                        dragCancel = false;
+                        if (root.hermesState === "recording" && root.hermesLocked) {
+                            lockedTap = true;
+                            holdPressed = false;
+                            var pl = mapToItem(hermesBodyFlick, mouse.x, mouse.y);
+                            pressY = pl.y;
+                            pressX = pl.x;
+                            pressMs = Date.now();
+                            return;
+                        }
+                        lockedTap = false;
+                        if (!root.hermesNetReady || root.hermesBusy ||
+                            root.hermesState === "thinking" ||
+                            root.hermesState === "streaming" || root.hermesState === "recording") {
+                            holdPressed = false;
+                            return;
+                        }
+                        holdPressed = true;
+                        var p0 = mapToItem(hermesBodyFlick, mouse.x, mouse.y);
+                        pressY = p0.y;
+                        pressX = p0.x;
+                        pressMs = Date.now();
+                        root.hermesHoldLong = false;
+                        hermesHoldTimer.restart();
+                        hermesLockHintTimer.restart();
+                    }
+                    onPositionChanged: {
+                        var p1 = mapToItem(hermesBodyFlick, mouse.x, mouse.y);
+                        if (holdPressed && root.hermesState !== "recording" &&
+                            (Math.abs(p1.y - pressY) > 6 || Math.abs(p1.x - pressX) > 6)) {
+                            hermesHoldTimer.stop();
+                            hermesLockHintTimer.stop();
+                            holdPressed = false;
+                            root.hermesHoldLong = false;
+                        }
+                        if ((holdPressed || lockedTap) && root.hermesState === "recording") {
+                            dragCancel = (p1.y - pressY <= -90);
+                        }
+                    }
+                    onReleased: {
+                        var was = holdPressed;
+                        var wasLockedTap = lockedTap;
+                        var pr = mapToItem(hermesBodyFlick, mouse.x, mouse.y);
+                        var dy = pr.y - pressY;
+                        holdPressed = false;
+                        lockedTap = false;
+                        dragCancel = false;
+                        hermesHoldTimer.stop();
+                        hermesLockHintTimer.stop();
+                        if (wasLockedTap) {
+                            if (root.hermesState === "recording") {
+                                if (dy <= -90) root.hermesCancelRecording();
+                                else if (root.hermesLocked) root.hermesStopRecording();
+                            }
+                            return;
+                        }
+                        if (was && root.hermesState === "recording") {
+                            var heldMs = Date.now() - pressMs;
+                            if (dy <= -90) {
+                                root.hermesCancelRecording();
+                            } else if (heldMs >= 1000 && dy >= 24) {
+                                root.hermesLocked = true;
+                                root.hermesHoldLong = false;
+                                root.hermesStatus = "录音已锁定，点击发送";
+                            } else {
+                                root.hermesStopRecording();
+                            }
+                        } else {
+                            root.hermesHoldLong = false;
+                        }
+                    }
+                    onCanceled: {
+                        var was = holdPressed;
+                        holdPressed = false;
+                        lockedTap = false;
+                        dragCancel = false;
+                        hermesHoldTimer.stop();
+                        hermesLockHintTimer.stop();
+                        root.hermesHoldLong = false;
+                        if (was && root.hermesState === "recording" && !root.hermesLocked)
+                            root.hermesCancelRecording();
+                    }
+                }
+            }
+
+            // Swipe right from the left edge to go back.
+            MouseArea {
+                id: hermesEdgeBack
+                x: 0; y: 0
+                width: 28; height: 170
+                z: 40
+                property real startLocalX: 0
+                property real startLocalY: 0
+                property bool tracking: false
+                onPressed: {
+                    if (root.hermesState === "recording") {
+                        tracking = false;
+                        return;
+                    }
+                    tracking = true;
+                    startLocalX = mouse.x;
+                    startLocalY = mouse.y;
+                }
+                onPositionChanged: {
+                    if (!tracking) return;
+                    if (mouse.x - startLocalX > 45 && Math.abs(mouse.y - startLocalY) < 120) {
+                        tracking = false;
+                        root.openPage("home");
+                    }
+                }
+                onReleased: tracking = false
+                onCanceled: tracking = false
+            }
+            }
+        }
+    // ========================================================================
+    // Lock screen overlay (z above power/power-off overlay)
+    // ========================================================================
+    Rectangle {
+        id: lockOverlay
+        visible: root.locked
+        anchors.fill: parent
+        z: 500
+        color: "#04060A"
+
+        Rectangle {
+            x: 0; y: 0
+            width: 170; height: 120
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#0E1B2A" }
+                GradientStop { position: 1.0; color: "#04060A" }
+            }
+        }
+
+        Rectangle {
+            x: 73; y: 42
+            width: 24; height: 22
+            radius: 5
+            color: root.colCyanBg
+            border.width: 1
+            border.color: root.colCyan
+            Text {
+                anchors.centerIn: parent
+                text: "锁"
+                color: root.colCyan
+                font.family: root.familyBold
+                font.pixelSize: 9
+            }
+        }
+
+        Text {
+            x: 0; y: 94
+            width: 170
+            horizontalAlignment: Text.AlignHCenter
+            text: root.lockTime.length > 0 ? root.lockTime : "--:--"
+            color: "#F4F7FB"
+            font.family: root.familyBold
+            font.pixelSize: 46
+        }
+
+        Text {
+            x: 0; y: 152
+            width: 170
+            horizontalAlignment: Text.AlignHCenter
+            text: root.lockDate
+            color: root.colMuted
+            font.family: root.familySans
+            font.pixelSize: 9
+        }
+
+        Rectangle {
+            x: 47; y: 190
+            width: 52; height: 14
+            radius: 3
+            color: "transparent"
+            border.width: 1
+            border.color: root.colMuted
+            Rectangle {
+                x: 2; y: 2
+                width: Math.max(0, Math.min(1, (root.batCapacity >= 0 ? root.batCapacity : 0) / 100)) * 46
+                height: 8
+                radius: 2
+                color: root.batCapacity >= 0 && root.batCapacity <= 20 ? root.colRed : root.colGreen
+            }
+            Rectangle {
+                x: 53; y: 4
+                width: 2; height: 4
+                radius: 1
+                color: root.colMuted
+            }
+        }
+
+        Text {
+            x: 0; y: 209
+            width: 170
+            horizontalAlignment: Text.AlignHCenter
+            text: root.batCapacity >= 0 ? ("电量 " + root.batCapacity + "%") : "电量未知"
+            color: root.colMuted
+            font.family: root.familySans
+            font.pixelSize: 9
+        }
+
+        Text {
+            x: 0; y: 230
+            width: 170
+            horizontalAlignment: Text.AlignHCenter
+            text: root.wifiConnected
+                  ? ("WiFi 已连接" + (root.wifiIp.length > 0 ? " · " + root.wifiIp : ""))
+                  : "WiFi 未连接"
+            color: root.wifiConnected ? root.colGreen : root.colMuted
+            font.family: root.familySans
+            font.pixelSize: 8
+        }
+
+        Text {
+            x: 0; y: 258
+            width: 170
+            horizontalAlignment: Text.AlignHCenter
+            text: "上滑或轻触屏幕解锁"
+            color: root.colText
+            font.family: root.familySans
+            font.pixelSize: 10
+        }
+
+        Text {
+            x: 0; y: 274
+            width: 170
+            horizontalAlignment: Text.AlignHCenter
+            text: root.autoSleepSec > 0
+                  ? (root.autoSleepSec + " 秒后自动休眠 · 电源键解锁")
+                  : "未解锁将自动休眠 · 电源键解锁"
+            color: root.autoSleepSec > 0 && root.autoSleepSec <= 5 ? root.colAmber : "#566173"
+            font.family: root.familySans
+            font.pixelSize: 8
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            property real downY: 0
+            onPressed: downY = mouse.y
+            onReleased: {
+                if (downY - mouse.y > 24) root.wsSend({"type": "unlock"});
+            }
+            onClicked: root.wsSend({"type": "unlock"})
+        }
+    }
+
+        // ------------------------------------------------------------------
+        // Volume toast (shown briefly when volume keys are pressed)
+        // ------------------------------------------------------------------
+        Rectangle {
+            id: volumeToastBox
+            visible: root.volumeToast
+            z: 600
+            x: 35; y: 134
+            width: 100; height: 44
+            radius: 10
+            color: "#E61A2230"
+            border.width: 1
+            border.color: root.colCyan
+
+            Text {
+                x: 0; y: 5
+                width: 100
+                horizontalAlignment: Text.AlignHCenter
+                text: "音量 " + root.volumeLevel
+                color: root.colText
+                font.family: root.familyBold
+                font.pixelSize: 9
+            }
+            Rectangle {
+                x: 10; y: 25
+                width: 80; height: 9
+                radius: 4
+                color: "#0B1018"
+                border.width: 1
+                border.color: root.colBorder
+                Rectangle {
+                    x: 2; y: 2
+                    width: Math.max(0, Math.min(99, root.volumeLevel)) / 99 * 76
+                    height: 5
+                    radius: 2
+                    color: root.volumeLevel <= 0 ? root.colRed : root.colCyan
+                }
+            }
+        }
     }
 }

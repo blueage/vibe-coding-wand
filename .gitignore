@@ -12,3 +12,5 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 *.tmp
+# 运行期上传归档（保留最新文件与报告）
+measurements/uploads/history/

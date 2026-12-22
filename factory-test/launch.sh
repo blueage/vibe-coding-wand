@@ -1,18 +1,15 @@
 #!/bin/sh
-# TR205 factory self-test UI launcher (runs under Weston, enables ADB by default)
+# TR205 factory self-test UI launcher
+# Backend defaults to EGLFS direct (no Weston). Create /opt/factorytest/ui_backend
+# containing "weston" to fall back to Weston + Wayland.
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/oem/bin
-export XDG_RUNTIME_DIR=/tmp/.xdg
-export QT_QPA_PLATFORM=wayland
 export LD_LIBRARY_PATH=/data/system/lib:/oem/lib:${LD_LIBRARY_PATH}
 export LANG=zh_CN.UTF-8
 
 FT_DIR=/opt/factorytest
 HELPER=${FT_DIR}/factorytestd
 QML=${FT_DIR}/FactoryTest.qml
-
-mkdir -p /tmp/.xdg
-chmod 0700 /tmp/.xdg
 
 wake_backlight() {
     if [ -w /sys/class/backlight/backlight/bl_power ]; then
@@ -57,6 +54,12 @@ ensure_adb() {
     fi
 }
 
+UI_BACKEND=eglfs
+if [ -f "$FT_DIR/ui_backend" ]; then
+    UI_BACKEND=$(cat "$FT_DIR/ui_backend" 2>/dev/null | tr -d ' \r\n')
+fi
+[ -n "$UI_BACKEND" ] || UI_BACKEND=eglfs
+
 wake_backlight
 ensure_adb
 
@@ -64,13 +67,38 @@ ensure_adb
 killall -q factorytestd 2>/dev/null || true
 killall -q qmlscene 2>/dev/null || true
 killall -q dicpen 2>/dev/null || true
+killall -q vibewandd penmoused 2>/dev/null || true
 
-# Wait for Weston Wayland socket
-i=0
-while [ ! -S "${XDG_RUNTIME_DIR}/wayland-0" ] && [ $i -lt 100 ]; do
-    sleep 0.1
-    i=$((i + 1))
-done
+export XDG_RUNTIME_DIR=/tmp/.xdg
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+if [ "$UI_BACKEND" = "weston" ]; then
+    QML=${FT_DIR}/FactoryTest_weston.qml
+    export QT_QPA_PLATFORM=wayland
+    if ! pidof weston >/dev/null 2>&1; then
+        /oem/bin/sg_weston.sh >/tmp/factorytest_weston.log 2>&1 &
+    fi
+    i=0
+    while [ ! -S "${XDG_RUNTIME_DIR}/wayland-0" ] && [ $i -lt 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+else
+    UI_BACKEND=eglfs
+    QML=${FT_DIR}/FactoryTest.qml
+    if pidof weston >/dev/null 2>&1; then
+        killall -q weston weston-keyboard weston-desktop-shell 2>/dev/null || true
+        i=0
+        while pidof weston >/dev/null 2>&1 && [ $i -lt 30 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+    fi
+    export QT_QPA_PLATFORM=eglfs
+    export QT_QPA_EGLFS_INTEGRATION=eglfs_kms
+    export QT_QPA_EGLFS_HIDECURSOR=1
+fi
 
 # Make sure camera LED starts off
 echo 0 > /sys/class/leds/camera-led/brightness 2>/dev/null || true
@@ -79,17 +107,32 @@ echo 0 > /sys/class/leds/camera-led/brightness 2>/dev/null || true
 "${HELPER}" >/tmp/factorytest_helper.log 2>&1 &
 sleep 0.3
 
-echo "[factorytest] launcher started $(date)" >/tmp/factorytest_launch.log
+# Start Tailscale userspace daemon (SOCKS5 127.0.0.1:1055 for Hermes bridge)
+TS_SCRIPT=/mnt/sdcard/tr205/tailscale/start_tailscale.sh
+if [ -x "$TS_SCRIPT" ] && ! pidof tailscaled >/dev/null 2>&1; then
+    "$TS_SCRIPT" >/tmp/factorytest_tailscale_launch.log 2>&1 &
+fi
+
+# Ensure WiFi client connection (waits for wlan0 module load; idempotent)
+WIFI_SCRIPT=${FT_DIR}/wifi_connect.sh
+if [ -x "$WIFI_SCRIPT" ]; then
+    "$WIFI_SCRIPT" >/tmp/factorytest_wifi_launch.log 2>&1 &
+fi
+
+echo "[factorytest] launcher started $(date) backend=${UI_BACKEND}" >/tmp/factorytest_launch.log
 
 while :; do
     if ! pidof factorytestd >/dev/null 2>&1; then
         "${HELPER}" >>/tmp/factorytest_helper.log 2>&1 &
         sleep 0.3
     fi
+    if [ -x "$TS_SCRIPT" ] && ! pidof tailscaled >/dev/null 2>&1; then
+        "$TS_SCRIPT" >/tmp/factorytest_tailscale_launch.log 2>&1 &
+    fi
     if ! pidof qmlscene >/dev/null 2>&1; then
         if [ -f "${QML}" ]; then
             (cd "${FT_DIR}" && /usr/bin/qmlscene --fullscreen "${QML}") >/tmp/factorytest_ui.log 2>&1 &
-            sleep 0.5
+            sleep 0.2
         else
             echo "[factorytest] missing ${QML}" >>/tmp/factorytest_launch.log
             sleep 5
